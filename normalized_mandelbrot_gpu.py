@@ -1,0 +1,1459 @@
+import sys
+import os
+import time
+import math
+import traceback
+import logging
+
+from dataclasses import dataclass
+
+from PySide6.QtCore import Qt, QTimer, QPoint
+from PySide6.QtGui import QSurfaceFormat
+from PySide6.QtOpenGL import (
+    QOpenGLShader,
+    QOpenGLShaderProgram,
+    QOpenGLVertexArrayObject,
+)
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
+
+from PySide6.QtWidgets import (
+    QApplication,
+    QMainWindow,
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QFormLayout,
+    QLabel,
+    QSlider,
+    QComboBox,
+    QDoubleSpinBox,
+    QCheckBox,
+    QPushButton,
+    QGroupBox,
+    QSplitter,
+    QTextEdit,
+    QMessageBox,
+)
+
+
+# ============================================================
+# PATHS / DEBUG
+# ============================================================
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE = os.path.join(BASE_DIR, "netbrot_debug.log")
+
+logging.basicConfig(
+    filename=LOG_FILE,
+    filemode="w",
+    level=logging.DEBUG,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+
+DEBUG_PANEL = None
+
+
+def log(message, level=logging.INFO):
+    message = str(message)
+
+    if level == logging.ERROR:
+        logging.error(message)
+    elif level == logging.WARNING:
+        logging.warning(message)
+    elif level == logging.DEBUG:
+        logging.debug(message)
+    else:
+        logging.info(message)
+
+    print(message, flush=True)
+
+    try:
+        if DEBUG_PANEL is not None:
+            DEBUG_PANEL.add_message(message, level)
+    except Exception:
+        pass
+
+
+def exception_hook(exc_type, exc_value, exc_tb):
+    text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+
+    log("UNHANDLED PYTHON EXCEPTION:\n" + text, logging.ERROR)
+
+    try:
+        if DEBUG_PANEL is not None:
+            DEBUG_PANEL.set_status("PYTHON ERROR")
+            DEBUG_PANEL.add_message(text, logging.ERROR)
+    except Exception:
+        pass
+
+
+sys.excepthook = exception_hook
+
+
+# ============================================================
+# SHADERS
+# ============================================================
+
+VERTEX_SHADER = """
+#version 330 core
+
+out vec2 v_uv;
+
+void main()
+{
+    vec2 p;
+
+    if (gl_VertexID == 0)
+        p = vec2(-1.0, -1.0);
+    else if (gl_VertexID == 1)
+        p = vec2(3.0, -1.0);
+    else
+        p = vec2(-1.0, 3.0);
+
+    v_uv = p * 0.5 + 0.5;
+
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+"""
+
+
+# ------------------------------------------------------------
+# u_strength теперь может принимать значения вплоть до ±1000.
+#
+# При больших |strength| рост/сжатие радиуса может быть
+# экстремально резким на каждой итерации, поэтому защита от
+# переполнения (clamp на r и на finalR) усилена.
+# ------------------------------------------------------------
+
+FRAGMENT_SHADER = """
+#version 330 core
+
+in vec2 v_uv;
+
+out vec4 fragColor;
+
+uniform vec2 u_resolution;
+uniform vec2 u_center;
+
+uniform float u_scale;       // = 3.5 / zoom
+
+uniform int u_iterations;
+
+uniform int u_normalization; // 0=rational 1=tanh 2=exp 3=power 4=clamp 5=none
+uniform float u_strength;    // -1000.0 .. 1000.0
+
+uniform bool u_allow_reflection;
+
+uniform int u_initial;       // 0=zero 1=c 2=random
+
+uniform int u_color_mode;    // 0=average 1=final 2=activity 3=angle
+
+uniform float u_time;
+uniform bool u_animate;
+
+
+vec2 cmul(vec2 a, vec2 b)
+{
+    return vec2(
+        a.x * b.x - a.y * b.y,
+        a.x * b.y + a.y * b.x
+    );
+}
+
+
+float hash(vec2 p)
+{
+    return fract(
+        sin(
+            dot(p, vec2(127.1, 311.7))
+        ) * 43758.5453123
+    );
+}
+
+
+vec2 normalizeZ(vec2 z)
+{
+    if (u_normalization == 5)
+        return z; // none
+
+    float r = length(z);
+
+    if (r < 1e-12)
+        return z;
+
+    float newR;
+
+    if (u_normalization == 0)
+    {
+        newR = r / (1.0 + r);
+    }
+    else if (u_normalization == 1)
+    {
+        newR = tanh(r);
+    }
+    else if (u_normalization == 2)
+    {
+        newR = 1.0 - exp(-r);
+    }
+    else if (u_normalization == 3)
+    {
+        newR = r / sqrt(1.0 + r * r);
+    }
+    else
+    {
+        newR = min(r, 1.0);
+    }
+
+    // mix(r, newR, t) = r + (newR - r) * t
+    //
+    // При больших |t| (до 1000) это слагаемое может быть
+    // огромным, поэтому ограничиваем итоговый finalR разумным
+    // потолком, чтобы избежать Inf/NaN на следующих шагах.
+
+    float finalR = mix(r, newR, u_strength);
+
+    if (!u_allow_reflection)
+    {
+        finalR = max(finalR, 0.0);
+    }
+
+    finalR = clamp(finalR, -1.0e6, 1.0e6);
+
+    return z / r * finalR;
+}
+
+
+vec3 hsv2rgb(float h, float s, float v)
+{
+    h = fract(h);
+
+    vec3 k = vec3(1.0, 2.0 / 3.0, 1.0 / 3.0);
+
+    vec3 p = abs(fract(h + k) * 6.0 - 3.0);
+
+    vec3 rgb = mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), s);
+
+    return v * rgb;
+}
+
+
+void main()
+{
+    float aspect = u_resolution.x / max(u_resolution.y, 1.0);
+
+    vec2 p = v_uv * 2.0 - 1.0;
+    p.x *= aspect;
+
+    vec2 animOffset = vec2(0.0);
+
+    if (u_animate)
+    {
+        animOffset =
+            0.01 * vec2(
+                sin(u_time * 0.31),
+                cos(u_time * 0.27)
+            );
+    }
+
+    vec2 c = u_center + (p + animOffset) * u_scale;
+
+    vec2 z;
+
+    if (u_initial == 0)
+    {
+        z = vec2(0.0);
+    }
+    else if (u_initial == 1)
+    {
+        z = c;
+    }
+    else
+    {
+        float rx = hash(gl_FragCoord.xy) * 2.0 - 1.0;
+        float ry = hash(gl_FragCoord.xy + vec2(37.0, 17.0)) * 2.0 - 1.0;
+
+        z = vec2(rx, ry);
+    }
+
+    float sumRadius = 0.0;
+    float sumChange = 0.0;
+    float previousRadius = 0.0;
+    float lastRadius = 0.0;
+    float angle = 0.0;
+
+    int iters = u_iterations;
+
+    for (int i = 0; i < 2048; i++)
+    {
+        if (i >= iters)
+            break;
+
+        vec2 z2 = cmul(z, z);
+
+        vec2 next = z2 + c;
+
+        next = normalizeZ(next);
+
+        float r = length(next);
+
+        if (r > 1.0e8 || r != r) // r != r ловит NaN
+        {
+            r = 1.0e8;
+            next = vec2(1.0e8, 0.0);
+        }
+
+        sumRadius += r;
+
+        sumChange += abs(r - previousRadius);
+
+        previousRadius = r;
+        lastRadius = r;
+
+        angle = atan(next.y, next.x);
+
+        z = next;
+    }
+
+    float itersF = max(float(iters), 1.0);
+
+    float average = sumRadius / itersF;
+    float activity = sumChange / itersF;
+
+    float hue;
+    float value;
+
+    if (u_color_mode == 0)
+    {
+        hue = average * 1.5;
+        value = 0.1 + min(1.0, average * 2.0);
+    }
+    else if (u_color_mode == 1)
+    {
+        hue = lastRadius * 1.5;
+        value = 0.1 + min(1.0, lastRadius * 0.9);
+    }
+    else if (u_color_mode == 2)
+    {
+        hue = activity * 4.0;
+        value = 0.1 + min(1.0, activity * 4.0);
+    }
+    else
+    {
+        hue = (angle + 3.14159265) / (2.0 * 3.14159265);
+        value = 0.2 + min(1.0, average * 0.8);
+    }
+
+    if (average < 0.01)
+    {
+        value *= 0.1;
+    }
+
+    vec3 color = hsv2rgb(hue, 0.9, clamp(value, 0.0, 1.0));
+
+    fragColor = vec4(color, 1.0);
+}
+"""
+
+
+# ============================================================
+# STATE
+# ============================================================
+
+@dataclass
+class FractalState:
+    center_x: float = -0.5
+    center_y: float = 0.0
+
+    zoom: float = 1.0
+
+    iterations: int = 100
+
+    # 0=rational 1=tanh 2=exp 3=power 4=clamp 5=none
+    normalization: int = 0
+
+    # Теперь -1000.0 .. 1000.0, точность до 6 знаков.
+    strength: float = 1.0
+
+    allow_reflection: bool = True
+
+    # 0=zero 1=c 2=random
+    initial: int = 0
+
+    # 0=average 1=final 2=activity 3=angle
+    color_mode: int = 0
+
+    animate: bool = False
+
+
+# ============================================================
+# DEBUG PANEL
+# ============================================================
+
+class DebugPanel(QWidget):
+
+    def __init__(self):
+        super().__init__()
+
+        layout = QVBoxLayout(self)
+
+        top = QHBoxLayout()
+
+        title = QLabel("NETBROT MINI DEBUGGER")
+        title.setStyleSheet("font-weight: bold; font-size: 14px;")
+
+        top.addWidget(title)
+        top.addStretch()
+
+        clear_button = QPushButton("Очистить")
+        clear_button.clicked.connect(self.clear)
+        top.addWidget(clear_button)
+
+        layout.addLayout(top)
+
+        self.console = QTextEdit()
+        self.console.setReadOnly(True)
+        self.console.setStyleSheet(
+            """
+            QTextEdit {
+                background-color: #080a0d;
+                color: #d8dde6;
+                border: 1px solid #30353d;
+                font-family: Consolas;
+                font-size: 9pt;
+            }
+            """
+        )
+
+        layout.addWidget(self.console)
+
+        self.status = QLabel("Статус: запуск...")
+        self.status.setStyleSheet("font-weight: bold;")
+
+        layout.addWidget(self.status)
+
+    def add_message(self, message, level=logging.INFO):
+        if level == logging.ERROR:
+            prefix = "ERROR"
+        elif level == logging.WARNING:
+            prefix = "WARN"
+        elif level == logging.DEBUG:
+            prefix = "DEBUG"
+        else:
+            prefix = "INFO"
+
+        timestamp = time.strftime("%H:%M:%S")
+
+        self.console.append(f"[{timestamp}] [{prefix}] {message}")
+
+        bar = self.console.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def set_status(self, text):
+        self.status.setText("Статус: " + str(text))
+
+    def clear(self):
+        self.console.clear()
+
+
+# ============================================================
+# OPENGL FRACTAL
+# ============================================================
+
+class MandelbrotWidget(QOpenGLWidget):
+
+    def __init__(self, state, debug_panel):
+        super().__init__()
+
+        self.state = state
+        self.debug_panel = debug_panel
+
+        self.program = None
+        self.vao = None
+        self.opengl_ready = False
+        self.failed = False
+
+        self.loc_resolution = -1
+        self.loc_center = -1
+        self.loc_scale = -1
+        self.loc_iterations = -1
+        self.loc_normalization = -1
+        self.loc_strength = -1
+        self.loc_allow_reflection = -1
+        self.loc_initial = -1
+        self.loc_color_mode = -1
+        self.loc_time = -1
+        self.loc_animate = -1
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(16)
+
+        self.elapsed = 0.0
+
+        self.dragging = False
+        self.last_mouse = QPoint()
+
+        self.frame_counter = 0
+        self.last_fps_time = time.monotonic()
+        self.fps = 0.0
+
+        self.setMinimumSize(640, 480)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+        log("MandelbrotWidget создан.")
+
+    # --------------------------------------------------------
+    # TIMER
+    # --------------------------------------------------------
+
+    def tick(self):
+        self.elapsed += 0.016
+        self.frame_counter += 1
+
+        now = time.monotonic()
+
+        if now - self.last_fps_time >= 1.0:
+            elapsed = now - self.last_fps_time
+            self.fps = self.frame_counter / max(elapsed, 0.0001)
+
+            self.frame_counter = 0
+            self.last_fps_time = now
+
+            try:
+                self.window().setWindowTitle(
+                    f"NetBrot | {self.fps:.0f} FPS | GPU"
+                )
+            except Exception:
+                pass
+
+        self.update()
+
+    # --------------------------------------------------------
+    # OPENGL INIT
+    # --------------------------------------------------------
+
+    def initializeGL(self):
+        log("initializeGL() started.")
+
+        try:
+            context = self.context()
+
+            if context is None:
+                raise RuntimeError("OpenGL context == None")
+
+            fmt = context.format()
+
+            log("OpenGL context получен.")
+            log(f"OpenGL version: {fmt.majorVersion()}.{fmt.minorVersion()}")
+            log(f"OpenGL profile: {fmt.profile()}")
+
+            functions = context.functions()
+
+            vendor = functions.glGetString(0x1F00)
+            renderer = functions.glGetString(0x1F01)
+            version = functions.glGetString(0x1F02)
+
+            def decode(value):
+                if value is None:
+                    return "<NULL>"
+                if isinstance(value, bytes):
+                    return value.decode("utf-8", errors="replace")
+                return str(value)
+
+            vendor = decode(vendor)
+            renderer = decode(renderer)
+            version = decode(version)
+
+            log("GPU Vendor: " + vendor)
+            log("GPU Renderer: " + renderer)
+            log("OpenGL Version: " + version)
+
+            self.debug_panel.set_status("GPU: " + renderer)
+
+            log("Создаём QOpenGLShaderProgram...")
+            self.program = QOpenGLShaderProgram(self)
+
+            log("Компиляция vertex shader...")
+            vertex_ok = self.program.addShaderFromSourceCode(
+                QOpenGLShader.Vertex, VERTEX_SHADER
+            )
+
+            if not vertex_ok:
+                shader_log = self.program.log()
+                log("VERTEX SHADER ERROR:\n" + shader_log, logging.ERROR)
+                self.debug_panel.set_status("Ошибка vertex shader")
+                return
+
+            log("Vertex shader OK.")
+
+            log("Компиляция fragment shader...")
+            fragment_ok = self.program.addShaderFromSourceCode(
+                QOpenGLShader.Fragment, FRAGMENT_SHADER
+            )
+
+            if not fragment_ok:
+                shader_log = self.program.log()
+                log("FRAGMENT SHADER ERROR:\n" + shader_log, logging.ERROR)
+                self.debug_panel.set_status("Ошибка fragment shader")
+                return
+
+            log("Fragment shader OK.")
+
+            log("Линкуем shader program...")
+            link_ok = self.program.link()
+
+            if not link_ok:
+                shader_log = self.program.log()
+                log("SHADER LINK ERROR:\n" + shader_log, logging.ERROR)
+                self.debug_panel.set_status("Ошибка shader link")
+                return
+
+            log("Shader program LINK OK.")
+
+            functions.glClearColor(0.01, 0.01, 0.015, 1.0)
+
+            log("Создаём VAO...")
+
+            self.vao = QOpenGLVertexArrayObject(self)
+
+            if not self.vao.create():
+                raise RuntimeError("Не удалось создать VAO.")
+
+            log("VAO создан.")
+
+            self.loc_resolution = self.program.uniformLocation("u_resolution")
+            self.loc_center = self.program.uniformLocation("u_center")
+            self.loc_scale = self.program.uniformLocation("u_scale")
+            self.loc_iterations = self.program.uniformLocation("u_iterations")
+            self.loc_normalization = self.program.uniformLocation("u_normalization")
+            self.loc_strength = self.program.uniformLocation("u_strength")
+            self.loc_allow_reflection = self.program.uniformLocation(
+                "u_allow_reflection"
+            )
+            self.loc_initial = self.program.uniformLocation("u_initial")
+            self.loc_color_mode = self.program.uniformLocation("u_color_mode")
+            self.loc_time = self.program.uniformLocation("u_time")
+            self.loc_animate = self.program.uniformLocation("u_animate")
+
+            log(
+                "Uniform locations: "
+                f"resolution={self.loc_resolution}, "
+                f"center={self.loc_center}, "
+                f"scale={self.loc_scale}, "
+                f"iterations={self.loc_iterations}, "
+                f"normalization={self.loc_normalization}, "
+                f"strength={self.loc_strength}, "
+                f"allow_reflection={self.loc_allow_reflection}, "
+                f"initial={self.loc_initial}, "
+                f"color_mode={self.loc_color_mode}, "
+                f"time={self.loc_time}, "
+                f"animate={self.loc_animate}"
+            )
+
+            self.opengl_ready = True
+            self.failed = False
+
+            self.debug_panel.set_status("GPU renderer готов")
+            log("initializeGL() SUCCESS.")
+
+        except Exception:
+            text = traceback.format_exc()
+            log("initializeGL() EXCEPTION:\n" + text, logging.ERROR)
+            self.failed = True
+            self.debug_panel.set_status("ОШИБКА initializeGL")
+
+    # --------------------------------------------------------
+    # RESIZE
+    # --------------------------------------------------------
+
+    def resizeGL(self, width, height):
+        try:
+            if self.context() is None:
+                return
+
+            dpr = self.devicePixelRatioF()
+
+            self.context().functions().glViewport(
+                0, 0, int(width * dpr), int(height * dpr)
+            )
+
+        except Exception:
+            log("resizeGL ERROR:\n" + traceback.format_exc(), logging.ERROR)
+
+    # --------------------------------------------------------
+    # RENDER
+    # --------------------------------------------------------
+
+    def paintGL(self):
+        if not self.opengl_ready:
+            return
+
+        if self.failed:
+            return
+
+        try:
+            context = self.context()
+
+            if context is None:
+                raise RuntimeError("OpenGL context исчез.")
+
+            functions = context.functions()
+
+            dpr = self.devicePixelRatioF()
+
+            width = max(1, int(self.width() * dpr))
+            height = max(1, int(self.height() * dpr))
+
+            functions.glViewport(0, 0, width, height)
+            functions.glClear(0x00004000)
+
+            if not self.program.bind():
+                raise RuntimeError(
+                    "Shader program bind failed.\n" + self.program.log()
+                )
+
+            self.vao.bind()
+
+            scale = 3.5 / max(self.state.zoom, 1e-12)
+
+            functions.glUniform2f(
+                self.loc_resolution, float(width), float(height)
+            )
+
+            functions.glUniform2f(
+                self.loc_center,
+                float(self.state.center_x),
+                float(self.state.center_y),
+            )
+
+            functions.glUniform1f(self.loc_scale, float(scale))
+
+            functions.glUniform1i(
+                self.loc_iterations, int(self.state.iterations)
+            )
+
+            functions.glUniform1i(
+                self.loc_normalization, int(self.state.normalization)
+            )
+
+            functions.glUniform1f(
+                self.loc_strength, float(self.state.strength)
+            )
+
+            functions.glUniform1i(
+                self.loc_allow_reflection,
+                int(bool(self.state.allow_reflection)),
+            )
+
+            functions.glUniform1i(
+                self.loc_initial, int(self.state.initial)
+            )
+
+            functions.glUniform1i(
+                self.loc_color_mode, int(self.state.color_mode)
+            )
+
+            functions.glUniform1f(self.loc_time, float(self.elapsed))
+
+            functions.glUniform1i(
+                self.loc_animate, int(bool(self.state.animate))
+            )
+
+            # GL_TRIANGLES
+            functions.glDrawArrays(0x0004, 0, 3)
+
+            self.vao.release()
+            self.program.release()
+
+        except Exception:
+            text = traceback.format_exc()
+            log("paintGL() ERROR:\n" + text, logging.ERROR)
+            self.debug_panel.set_status("ОШИБКА paintGL")
+            self.failed = True
+
+            try:
+                if self.vao is not None:
+                    self.vao.release()
+            except Exception:
+                pass
+
+            try:
+                if self.program is not None:
+                    self.program.release()
+            except Exception:
+                pass
+
+    # ========================================================
+    # CAMERA
+    # ========================================================
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.dragging = True
+            self.last_mouse = event.position().toPoint()
+        elif event.button() == Qt.RightButton:
+            self.reset_camera()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.dragging = False
+
+    def mouseMoveEvent(self, event):
+        if not self.dragging:
+            return
+
+        pos = event.position().toPoint()
+        delta = pos - self.last_mouse
+        self.last_mouse = pos
+
+        scale = 3.5 / max(self.state.zoom, 1e-12)
+
+        aspect = self.width() / max(self.height(), 1)
+
+        self.state.center_x -= (
+            delta.x() / max(self.width(), 1)
+        ) * 2.0 * scale * aspect
+
+        self.state.center_y += (
+            delta.y() / max(self.height(), 1)
+        ) * 2.0 * scale
+
+        self.update()
+
+    def wheelEvent(self, event):
+        cursor = event.position()
+
+        aspect = self.width() / max(self.height(), 1)
+
+        nx = (cursor.x() / max(self.width(), 1)) * 2.0 - 1.0
+        ny = 1.0 - (cursor.y() / max(self.height(), 1)) * 2.0
+
+        nx *= aspect
+
+        scale_before = 3.5 / max(self.state.zoom, 1e-12)
+
+        before_x = self.state.center_x + nx * scale_before
+        before_y = self.state.center_y + ny * scale_before
+
+        if event.angleDelta().y() > 0:
+            zoom_factor = 1.0 / 0.82
+        else:
+            zoom_factor = 0.82
+
+        self.state.zoom = max(
+            1e-12, min(1e12, self.state.zoom * zoom_factor)
+        )
+
+        scale_after = 3.5 / max(self.state.zoom, 1e-12)
+
+        after_x = self.state.center_x + nx * scale_after
+        after_y = self.state.center_y + ny * scale_after
+
+        self.state.center_x += before_x - after_x
+        self.state.center_y += before_y - after_y
+
+        self.update()
+
+    def reset_camera(self):
+        self.state.center_x = -0.5
+        self.state.center_y = 0.0
+        self.state.zoom = 1.0
+
+        self.update()
+
+
+# ============================================================
+# CONTROL PANEL
+# ============================================================
+
+class Controls(QWidget):
+
+    ZOOM_SLIDER_MIN = -1000
+    ZOOM_SLIDER_MAX = 1000
+
+    # ------------------------------------------------
+    # STRENGTH — нелинейный (кубический) слайдер.
+    #
+    # Диапазон слайдера: -1000 .. 1000 (целые тики).
+    # t = slider / 1000   → t ∈ [-1, 1]
+    # strength = sign(t) * |t|^3 * STRENGTH_MAX
+    #
+    # Благодаря кубической зависимости:
+    #   - вблизи нуля (где происходит самое интересное)
+    #     шаг слайдера даёт очень мелкие изменения strength,
+    #   - на краях диапазона один тик слайдера соответствует
+    #     огромному изменению strength,
+    # что позволяет одним и тем же слайдером удобно управлять
+    # диапазоном от долей сотых до тысяч.
+    # ------------------------------------------------
+
+    STRENGTH_MAX = 10000.0
+    STRENGTH_SLIDER_MIN = -1000
+    STRENGTH_SLIDER_MAX = 10000
+
+    def __init__(self, state, fractal):
+        super().__init__()
+
+        self.state = state
+        self.fractal = fractal
+
+        layout = QVBoxLayout(self)
+
+        title = QLabel("NORMALIZED MANDELBROT")
+        title.setStyleSheet("font-size: 18px; font-weight: bold;")
+        layout.addWidget(title)
+
+        help_label = QLabel(
+            "ЛКМ — движение\nКолесо — zoom\nПКМ — сброс камеры"
+        )
+        help_label.setStyleSheet("color: #9ca3af;")
+        layout.addWidget(help_label)
+
+        # ----------------------------------------------------
+        # MAIN PARAMETERS
+        # ----------------------------------------------------
+
+        params_box = QGroupBox("Параметры")
+        form = QFormLayout(params_box)
+
+        # Iterations
+
+        self.iterations = QSlider(Qt.Horizontal)
+        self.iterations.setRange(5, 2000)
+        self.iterations.setValue(self.state.iterations)
+        self.iterations.valueChanged.connect(self.change_iterations)
+
+        iteration_layout = QHBoxLayout()
+        iteration_layout.addWidget(self.iterations)
+
+        self.iteration_value = QLabel(str(self.state.iterations))
+        iteration_layout.addWidget(self.iteration_value)
+
+        form.addRow("Iterations:", iteration_layout)
+
+        # Zoom — log slider + exact spinbox
+
+        self.zoom_slider = QSlider(Qt.Horizontal)
+        self.zoom_slider.setRange(
+            self.ZOOM_SLIDER_MIN, self.ZOOM_SLIDER_MAX
+        )
+        self.zoom_slider.setValue(self._zoom_to_slider(self.state.zoom))
+        self.zoom_slider.valueChanged.connect(self.change_zoom_slider)
+
+        form.addRow("Zoom (слайдер):", self.zoom_slider)
+
+        self.zoom_spin = QDoubleSpinBox()
+        self.zoom_spin.setRange(1e-12, 1e12)
+        self.zoom_spin.setDecimals(10)
+        self.zoom_spin.setSingleStep(0.1)
+        self.zoom_spin.setValue(self.state.zoom)
+        self.zoom_spin.valueChanged.connect(self.change_zoom_spin)
+
+        form.addRow("Zoom (точно):", self.zoom_spin)
+
+        # Normalization
+
+        self.normalization = QComboBox()
+        self.normalization.addItems(
+            [
+                "r / (1 + r)",
+                "tanh(r)",
+                "1 - exp(-r)",
+                "r / sqrt(1 + r²)",
+                "Clamp r ≤ 1",
+                "Без нормализации",
+            ]
+        )
+        self.normalization.setCurrentIndex(self.state.normalization)
+        self.normalization.currentIndexChanged.connect(
+            self.change_normalization
+        )
+
+        form.addRow("Нормализация:", self.normalization)
+
+        # ------------------------------------------------
+        # STRENGTH — нелинейный слайдер + точный спинбокс
+        # с 6 знаками после запятой, диапазон -1000..1000.
+        # ------------------------------------------------
+
+        self.strength_slider = QSlider(Qt.Horizontal)
+        self.strength_slider.setRange(
+            self.STRENGTH_SLIDER_MIN, self.STRENGTH_SLIDER_MAX
+        )
+        self.strength_slider.setValue(
+            self._strength_to_slider(self.state.strength)
+        )
+        self.strength_slider.valueChanged.connect(
+            self.change_strength_slider
+        )
+
+        form.addRow("Сила (слайдер):", self.strength_slider)
+
+        self.strength_spin = QDoubleSpinBox()
+        self.strength_spin.setRange(
+            -self.STRENGTH_MAX, self.STRENGTH_MAX
+        )
+        self.strength_spin.setDecimals(6)
+        self.strength_spin.setSingleStep(0.000001)
+        self.strength_spin.setValue(self.state.strength)
+        self.strength_spin.valueChanged.connect(
+            self.change_strength_spin
+        )
+
+        form.addRow("Сила (точно):", self.strength_spin)
+
+        # Allow reflection
+
+        self.allow_reflection = QCheckBox(
+            "Разрешить отражение (finalR < 0)"
+        )
+        self.allow_reflection.setChecked(self.state.allow_reflection)
+        self.allow_reflection.toggled.connect(
+            self.change_allow_reflection
+        )
+
+        form.addRow("", self.allow_reflection)
+
+        # Initial Z
+
+        self.initial = QComboBox()
+        self.initial.addItems(
+            [
+                "z₀ = 0",
+                "z₀ = c",
+                "случайное z₀",
+            ]
+        )
+        self.initial.setCurrentIndex(self.state.initial)
+        self.initial.currentIndexChanged.connect(self.change_initial)
+
+        form.addRow("Начальное Z:", self.initial)
+
+        # Color mode
+
+        self.color_mode = QComboBox()
+        self.color_mode.addItems(
+            [
+                "Средний радиус",
+                "Последний радиус",
+                "Активность",
+                "Угол",
+            ]
+        )
+        self.color_mode.setCurrentIndex(self.state.color_mode)
+        self.color_mode.currentIndexChanged.connect(self.change_color_mode)
+
+        form.addRow("Окрашивание:", self.color_mode)
+
+        # Center X / Y
+
+        self.center_x = QDoubleSpinBox()
+        self.center_x.setRange(-1.0e9, 1.0e9)
+        self.center_x.setDecimals(8)
+        self.center_x.setSingleStep(0.01)
+        self.center_x.setValue(self.state.center_x)
+        self.center_x.valueChanged.connect(self.change_center_x)
+
+        form.addRow("Центр X:", self.center_x)
+
+        self.center_y = QDoubleSpinBox()
+        self.center_y.setRange(-1.0e9, 1.0e9)
+        self.center_y.setDecimals(8)
+        self.center_y.setSingleStep(0.01)
+        self.center_y.setValue(self.state.center_y)
+        self.center_y.valueChanged.connect(self.change_center_y)
+
+        form.addRow("Центр Y:", self.center_y)
+
+        # Animate
+
+        self.animate = QCheckBox("Лёгкая анимация")
+        self.animate.setChecked(self.state.animate)
+        self.animate.toggled.connect(self.change_animate)
+
+        form.addRow("", self.animate)
+
+        layout.addWidget(params_box)
+
+        # ----------------------------------------------------
+        # PRESETS
+        # ----------------------------------------------------
+
+        presets_box = QGroupBox("Пресеты")
+        presets_layout = QVBoxLayout(presets_box)
+
+        presets = [
+            ("Rational / Average", 0, 1.0, 0, 0),
+            ("Tanh / Final", 1, 1.0, 0, 1),
+            ("Exp / Activity", 2, 1.0, 0, 2),
+            ("Power / Angle", 3, 1.0, 0, 3),
+            ("Clamp / Average", 4, 1.0, 0, 0),
+            ("Classic (none) / Final", 5, 1.0, 0, 1),
+            ("Random Z0 / Activity", 0, 0.8, 2, 2),
+            ("Точное число (1.363282)", 0, 1.363282, 0, 3),
+            ("Огромная сила (50.0)", 0, 50.0, 0, 2),
+            ("Экстремальная сила (500.0)", 0, 500.0, 0, 2),
+            ("Отрицательный разгон (-0.5)", 0, -0.5, 0, 2),
+            ("Сильный разгон + отражение (-50.0)", 0, -50.0, 0, 2),
+        ]
+
+        for name, norm, strength, initial, color in presets:
+            button = QPushButton(name)
+            button.clicked.connect(
+                lambda checked=False,
+                n=norm,
+                s=strength,
+                i=initial,
+                c=color: self.apply_preset(n, s, i, c)
+            )
+            presets_layout.addWidget(button)
+
+        layout.addWidget(presets_box)
+
+        # ----------------------------------------------------
+        # RESET
+        # ----------------------------------------------------
+
+        reset_button = QPushButton("Сбросить камеру")
+        reset_button.clicked.connect(self.reset_and_sync)
+        layout.addWidget(reset_button)
+
+        layout.addStretch()
+
+        # ----------------------------------------------------
+        # SYNC TIMER
+        # ----------------------------------------------------
+
+        self.sync_timer = QTimer(self)
+        self.sync_timer.timeout.connect(self.sync_from_state)
+        self.sync_timer.start(200)
+
+    # ----------------------------------------------------
+    # ZOOM <-> SLIDER
+    # ----------------------------------------------------
+
+    def _zoom_to_slider(self, zoom):
+        zoom = max(zoom, 1e-12)
+        exponent = math.log10(zoom)
+        value = int(round(exponent * 100))
+        return max(
+            self.ZOOM_SLIDER_MIN, min(self.ZOOM_SLIDER_MAX, value)
+        )
+
+    def _slider_to_zoom(self, value):
+        exponent = value / 100.0
+        return 10.0 ** exponent
+
+    # ----------------------------------------------------
+    # STRENGTH <-> SLIDER (кубическая шкала)
+    # ----------------------------------------------------
+
+    def _strength_to_slider(self, strength):
+        strength = max(
+            -self.STRENGTH_MAX, min(self.STRENGTH_MAX, strength)
+        )
+
+        t = strength / self.STRENGTH_MAX  # -1..1
+
+        sign = 1.0 if t >= 0 else -1.0
+
+        cube_root = (abs(t)) ** (1.0 / 3.0)
+
+        value = int(round(sign * cube_root * self.STRENGTH_SLIDER_MAX))
+
+        return max(
+            self.STRENGTH_SLIDER_MIN,
+            min(self.STRENGTH_SLIDER_MAX, value),
+        )
+
+    def _slider_to_strength(self, value):
+        t = value / self.STRENGTH_SLIDER_MAX  # -1..1
+
+        sign = 1.0 if t >= 0 else -1.0
+
+        strength = sign * (abs(t) ** 3) * self.STRENGTH_MAX
+
+        return strength
+
+    # ----------------------------------------------------
+    # HANDLERS
+    # ----------------------------------------------------
+
+    def change_iterations(self, value):
+        self.state.iterations = int(value)
+        self.iteration_value.setText(str(value))
+        self.fractal.update()
+
+    def change_zoom_slider(self, value):
+        zoom = self._slider_to_zoom(value)
+        self.state.zoom = zoom
+
+        self.zoom_spin.blockSignals(True)
+        self.zoom_spin.setValue(zoom)
+        self.zoom_spin.blockSignals(False)
+
+        self.fractal.update()
+
+    def change_zoom_spin(self, value):
+        self.state.zoom = float(value)
+
+        self.zoom_slider.blockSignals(True)
+        self.zoom_slider.setValue(self._zoom_to_slider(value))
+        self.zoom_slider.blockSignals(False)
+
+        self.fractal.update()
+
+    def change_normalization(self, value):
+        self.state.normalization = int(value)
+        self.fractal.update()
+
+    def change_strength_slider(self, value):
+        strength = self._slider_to_strength(value)
+        self.state.strength = strength
+
+        self.strength_spin.blockSignals(True)
+        self.strength_spin.setValue(strength)
+        self.strength_spin.blockSignals(False)
+
+        self.fractal.update()
+
+    def change_strength_spin(self, value):
+        strength = float(value)
+        self.state.strength = strength
+
+        self.strength_slider.blockSignals(True)
+        self.strength_slider.setValue(
+            self._strength_to_slider(strength)
+        )
+        self.strength_slider.blockSignals(False)
+
+        self.fractal.update()
+
+    def change_allow_reflection(self, value):
+        self.state.allow_reflection = bool(value)
+        self.fractal.update()
+
+    def change_initial(self, value):
+        self.state.initial = int(value)
+        self.fractal.update()
+
+    def change_color_mode(self, value):
+        self.state.color_mode = int(value)
+        self.fractal.update()
+
+    def change_center_x(self, value):
+        self.state.center_x = float(value)
+        self.fractal.update()
+
+    def change_center_y(self, value):
+        self.state.center_y = float(value)
+        self.fractal.update()
+
+    def change_animate(self, value):
+        self.state.animate = bool(value)
+        self.fractal.update()
+
+    def apply_preset(self, normalization, strength, initial, color_mode):
+        self.normalization.setCurrentIndex(normalization)
+
+        # Устанавливаем через спинбокс — это автоматически
+        # синхронизирует и слайдер через change_strength_spin.
+        self.strength_spin.setValue(strength)
+
+        self.initial.setCurrentIndex(initial)
+        self.color_mode.setCurrentIndex(color_mode)
+
+    def reset_and_sync(self):
+        self.fractal.reset_camera()
+        self.sync_from_state()
+
+    def sync_from_state(self):
+        self.center_x.blockSignals(True)
+        self.center_x.setValue(self.state.center_x)
+        self.center_x.blockSignals(False)
+
+        self.center_y.blockSignals(True)
+        self.center_y.setValue(self.state.center_y)
+        self.center_y.blockSignals(False)
+
+        self.zoom_slider.blockSignals(True)
+        self.zoom_slider.setValue(self._zoom_to_slider(self.state.zoom))
+        self.zoom_slider.blockSignals(False)
+
+        self.zoom_spin.blockSignals(True)
+        self.zoom_spin.setValue(self.state.zoom)
+        self.zoom_spin.blockSignals(False)
+
+
+# ============================================================
+# MAIN WINDOW
+# ============================================================
+
+class MainWindow(QMainWindow):
+
+    def __init__(self):
+        super().__init__()
+
+        self.resize(1500, 900)
+        self.setWindowTitle("NetBrot — starting...")
+
+        self.state = FractalState()
+
+        self.debug = DebugPanel()
+
+        global DEBUG_PANEL
+        DEBUG_PANEL = self.debug
+
+        self.fractal = MandelbrotWidget(self.state, self.debug)
+        self.controls = Controls(self.state, self.fractal)
+
+        self.controls.setMinimumWidth(360)
+        self.controls.setMaximumWidth(460)
+
+        top = QSplitter(Qt.Horizontal)
+        top.addWidget(self.controls)
+        top.addWidget(self.fractal)
+        top.setSizes([350, 1100])
+        top.setStretchFactor(1, 1)
+
+        root = QSplitter(Qt.Vertical)
+        root.addWidget(top)
+        root.addWidget(self.debug)
+        root.setSizes([680, 220])
+
+        self.setCentralWidget(root)
+
+
+# ============================================================
+# STYLE
+# ============================================================
+
+STYLE = """
+
+QWidget {
+    background: #15171c;
+    color: #e6e9ef;
+    font-family: "Segoe UI";
+    font-size: 10pt;
+}
+
+
+QGroupBox {
+    border: 1px solid #343941;
+    border-radius: 8px;
+    margin-top: 10px;
+    padding-top: 12px;
+}
+
+
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 5px;
+}
+
+
+QPushButton {
+    background: #20242b;
+    border: 1px solid #3b414b;
+    border-radius: 6px;
+    padding: 7px;
+}
+
+
+QPushButton:hover {
+    background: #2a3039;
+}
+
+
+QPushButton:pressed {
+    background: #15181d;
+}
+
+
+QComboBox,
+QDoubleSpinBox {
+    background: #20242b;
+    border: 1px solid #3b414b;
+    border-radius: 6px;
+    padding: 5px;
+}
+
+
+QSlider::groove:horizontal {
+    height: 5px;
+    background: #303640;
+    border-radius: 2px;
+}
+
+
+QSlider::handle:horizontal {
+    width: 14px;
+    margin: -5px 0;
+    border-radius: 7px;
+    background: #d6dae2;
+}
+
+
+QTextEdit {
+    border: 1px solid #30343b;
+}
+
+"""
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+    try:
+        log("Запуск NetBrot...")
+        log("Python: " + sys.version)
+        log("Executable: " + sys.executable)
+        log("Script: " + os.path.abspath(__file__))
+        log("Debug log: " + LOG_FILE)
+
+        fmt = QSurfaceFormat()
+        fmt.setRenderableType(QSurfaceFormat.OpenGL)
+        fmt.setVersion(3, 3)
+        fmt.setProfile(QSurfaceFormat.CoreProfile)
+
+        fmt.setSwapInterval(0)
+
+        QSurfaceFormat.setDefaultFormat(fmt)
+
+        app = QApplication(sys.argv)
+        app.setApplicationName("NetBrot")
+        app.setStyleSheet(STYLE)
+
+        log("QApplication создан.")
+
+        window = MainWindow()
+        log("MainWindow создан.")
+
+        window.debug.set_status("Ожидание initializeGL()...")
+
+        window.show()
+        log("Window.show() завершён.")
+
+        return app.exec()
+
+    except Exception:
+        error = traceback.format_exc()
+        log("FATAL ERROR:\n" + error, logging.ERROR)
+
+        try:
+            QMessageBox.critical(None, "NetBrot — критическая ошибка", error)
+        except Exception:
+            pass
+
+        return 1
+
+
+# ============================================================
+# ENTRY
+# ============================================================
+
+if __name__ == "__main__":
+    sys.exit(main())
