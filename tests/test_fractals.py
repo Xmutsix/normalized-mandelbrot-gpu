@@ -48,6 +48,23 @@ class ControlsTest(unittest.TestCase):
         self.assertEqual((state.formula, state.plane), (3, 1))
         self.assertAlmostEqual(controls._slider_to_strength(-1000), -10000)
         self.assertAlmostEqual(controls._slider_to_strength(1000), 10000)
+        controls.formula.setCurrentIndex(8)
+        self.assertEqual((controls.iterations.minimum(), controls.iterations.maximum(), state.iterations), (0, 16, 5))
+        self.assertFalse(controls.normalization.isEnabled())
+        controls.iterations.setValue(2)
+        controls.geometry_ratio.setValue(2.4)
+        controls.formula.setCurrentIndex(9)
+        self.assertEqual(state.iterations, 2)
+        self.assertEqual(state.geometry_ratio, 3.0)
+        controls.geometry_ratio.setValue(3.4)
+        controls.formula.setCurrentIndex(8)
+        self.assertAlmostEqual(state.geometry_ratio, 2.4)
+        controls.formula.setCurrentIndex(0)
+        self.assertEqual(state.iterations, 100)
+        self.assertTrue(controls.normalization.isEnabled())
+        controls.formula.setCurrentIndex(9)
+        self.assertEqual(state.iterations, 2)
+        self.assertAlmostEqual(state.geometry_ratio, 3.4)
         controls.close()
 
 
@@ -67,7 +84,9 @@ class ShaderTest(unittest.TestCase):
                         u_iterations=40, u_normalization=0, u_strength=1.,
                         u_allow_reflection=True, u_initial=0, u_color_mode=0,
                         u_time=0., u_animate=False, u_formula=0, u_plane=0,
-                        u_fixed_c=(-0.8, 0.156), u_fixed_z=(0., 0.))
+                        u_fixed_c=(-0.8, 0.156), u_fixed_z=(0., 0.),
+                        u_geometry_ratio=2. if overrides.get("u_formula") == 8 else 3.,
+                        u_geometry_rotation=0.)
         defaults.update(overrides)
         for name, value in defaults.items():
             self.program[name].value = value
@@ -101,6 +120,20 @@ class ShaderTest(unittest.TestCase):
         self.assertNotEqual(pixel(10, 0.0, -0.8), white)
         self.assertEqual(pixel(11, 0.0, 0.0), white)
         self.assertNotEqual(pixel(11, 0.0, -0.8), white)
+
+    def test_geometric_depth_and_parameters_change_render(self):
+        for formula in range(8, 12):
+            shallow = self.render(u_formula=formula, u_iterations=0)
+            deeper = self.render(u_formula=formula, u_iterations=3)
+            self.assertNotEqual(shallow, deeper)
+            ratio = 2.4 if formula == 8 else 3.4
+            self.assertNotEqual(deeper, self.render(u_formula=formula, u_iterations=3,
+                                                     u_geometry_ratio=ratio))
+            self.assertNotEqual(deeper, self.render(u_formula=formula, u_iterations=3,
+                                                     u_geometry_rotation=0.3))
+            # Unrelated complex settings do not affect geometric fractals.
+            self.assertEqual(deeper, self.render(u_formula=formula, u_iterations=3,
+                                                  u_strength=-30., u_plane=3))
 
     def test_escape_coloring_and_fixed_parameters(self):
         image = self.render(u_normalization=5, u_color_mode=4)

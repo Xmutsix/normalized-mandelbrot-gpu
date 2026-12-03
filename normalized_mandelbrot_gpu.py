@@ -155,6 +155,8 @@ uniform int u_formula;
 uniform int u_plane;
 uniform vec2 u_fixed_c;
 uniform vec2 u_fixed_z;
+uniform float u_geometry_ratio;
+uniform float u_geometry_rotation;
 
 
 vec2 cmul(vec2 a, vec2 b)
@@ -266,8 +268,11 @@ void main()
     // parameter plane. Iterate inverse affine maps in a fixed domain.
     if (u_formula >= 8)
     {
+        float cs = cos(u_geometry_rotation);
+        float sn = sin(u_geometry_rotation);
+        point = vec2(cs * point.x + sn * point.y,
+                     -sn * point.x + cs * point.y);
         bool inside = true;
-        int depth = 0;
         int levels = min(u_iterations, 16);
         if (u_formula == 8) // Sierpinski triangle: barycentric coordinates
         {
@@ -278,11 +283,12 @@ void main()
             {
                 if (!inside || i >= levels) break;
                 float third = 1.0 - q.x - q.y;
-                if (q.x >= 0.5) q = vec2(2.0 * q.x - 1.0, 2.0 * q.y);
-                else if (q.y >= 0.5) q = vec2(2.0 * q.x, 2.0 * q.y - 1.0);
-                else if (third >= 0.5) q *= 2.0;
+                float ratio = u_geometry_ratio;
+                float threshold = 1.0 - 1.0 / ratio;
+                if (q.x >= threshold) q = vec2(ratio * q.x - (ratio - 1.0), ratio * q.y);
+                else if (q.y >= threshold) q = vec2(ratio * q.x, ratio * q.y - (ratio - 1.0));
+                else if (third >= threshold) q *= ratio;
                 else inside = false;
-                depth = i + 1;
             }
         }
         else // Square-based fractals in [-1, 1]²
@@ -290,24 +296,26 @@ void main()
             vec2 q = (point + 1.0) * 0.5;
             inside = all(greaterThanEqual(q, vec2(0.0))) &&
                      all(lessThanEqual(q, vec2(1.0)));
-            // The upper boundary belongs to the last cell, not a fourth cell.
-            q = min(q, vec2(0.99999994));
             for (int i = 0; i < 16; i++)
             {
                 if (!inside || i >= levels) break;
-                vec2 cell = floor(q * 3.0);
+                float ratio = u_geometry_ratio;
+                // Three possible copies per axis, including the middle one.
+                // For ratio > 3, the gaps between copies grow symmetrically.
+                vec2 scaled = q * ratio;
+                vec2 cell = clamp(floor(scaled * 2.0 / (ratio - 1.0)), 0.0, 2.0);
+                vec2 local = scaled - cell * (ratio - 1.0) * 0.5;
+                if (any(lessThan(local, vec2(0.0))) || any(greaterThan(local, vec2(1.0))))
+                    inside = false;
                 bool middleX = cell.x == 1.0;
                 bool middleY = cell.y == 1.0;
-                if (u_formula == 9 && middleX && middleY) inside = false; // carpet
-                if (u_formula == 10 && (middleX || middleY)) inside = false; // Cantor dust
-                if (u_formula == 11 && (middleX != middleY)) inside = false; // Vicsek cross
-                q = fract(q * 3.0);
-                depth = i + 1;
+                if (u_formula == 9 && middleX && middleY) inside = false;
+                if (u_formula == 10 && (middleX || middleY)) inside = false;
+                if (u_formula == 11 && (middleX != middleY)) inside = false;
+                q = local;
             }
         }
-        vec3 geometricColor = inside ? vec3(0.92, 0.95, 1.0) :
-            (depth == 0 ? vec3(0.015, 0.02, 0.04) :
-             hsv2rgb(0.55 + float(depth) * 0.035, 0.65, 0.16));
+        vec3 geometricColor = inside ? vec3(0.92, 0.95, 1.0) : vec3(0.015, 0.02, 0.04);
         fragColor = vec4(geometricColor, 1.0);
         return;
     }
@@ -476,6 +484,8 @@ class FractalState:
     fixed_c_y: float = 0.156
     fixed_z_x: float = 0.0
     fixed_z_y: float = 0.0
+    geometry_ratio: float = 2.0
+    geometry_rotation: float = 0.0
 
 
 # ============================================================
@@ -580,6 +590,8 @@ class MandelbrotWidget(QOpenGLWidget):
         self.loc_plane = -1
         self.loc_fixed_c = -1
         self.loc_fixed_z = -1
+        self.loc_geometry_ratio = -1
+        self.loc_geometry_rotation = -1
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -735,6 +747,8 @@ class MandelbrotWidget(QOpenGLWidget):
             self.loc_plane = self.program.uniformLocation("u_plane")
             self.loc_fixed_c = self.program.uniformLocation("u_fixed_c")
             self.loc_fixed_z = self.program.uniformLocation("u_fixed_z")
+            self.loc_geometry_ratio = self.program.uniformLocation("u_geometry_ratio")
+            self.loc_geometry_rotation = self.program.uniformLocation("u_geometry_rotation")
 
             log(
                 "Uniform locations: "
@@ -864,6 +878,9 @@ class MandelbrotWidget(QOpenGLWidget):
             functions.glUniform1i(self.loc_plane, self.state.plane)
             functions.glUniform2f(self.loc_fixed_c, self.state.fixed_c_x, self.state.fixed_c_y)
             functions.glUniform2f(self.loc_fixed_z, self.state.fixed_z_x, self.state.fixed_z_y)
+
+            functions.glUniform1f(self.loc_geometry_ratio, self.state.geometry_ratio)
+            functions.glUniform1f(self.loc_geometry_rotation, math.radians(self.state.geometry_rotation))
 
             # GL_TRIANGLES
             functions.glDrawArrays(0x0004, 0, 3)
@@ -1002,6 +1019,10 @@ class Controls(QWidget):
 
         self.state = state
         self.fractal = fractal
+        self.complex_iterations = state.iterations if state.formula < 8 else 100
+        self.geometry_iterations = state.iterations if state.formula >= 8 else 5
+        self.triangle_ratio = state.geometry_ratio if state.formula == 8 else 2.0
+        self.square_ratio = state.geometry_ratio if state.formula >= 9 else 3.0
 
         layout = QVBoxLayout(self)
 
@@ -1029,11 +1050,24 @@ class Controls(QWidget):
             "Треугольник Серпинского", "Ковёр Серпинского", "Пыль Кантора", "Фрактал Виксека",
         ])
         self.formula.setCurrentIndex(state.formula)
-        self.formula.currentIndexChanged.connect(lambda value: self.set_parameter("formula", value))
+        self.formula.currentIndexChanged.connect(self.change_formula)
         form.addRow("Фрактал:", self.formula)
-        geometry_help = QLabel("Геометрические фракталы используют только камеру и число итераций (макс. 16).")
+        geometry_help = QLabel("Для геометрических фракталов: глубина, коэффициент и поворот. Остальные настройки относятся к комплексным формулам.")
         geometry_help.setWordWrap(True)
         form.addRow("", geometry_help)
+        self.geometry_ratio = QDoubleSpinBox()
+        self.geometry_ratio.setRange(2.0, 5.0)
+        self.geometry_ratio.setDecimals(3)
+        self.geometry_ratio.setSingleStep(0.05)
+        self.geometry_ratio.setValue(state.geometry_ratio)
+        self.geometry_ratio.valueChanged.connect(self.change_geometry_ratio)
+        form.addRow("Коэффициент копий:", self.geometry_ratio)
+        self.geometry_rotation = QDoubleSpinBox()
+        self.geometry_rotation.setRange(-180.0, 180.0)
+        self.geometry_rotation.setSuffix("°")
+        self.geometry_rotation.setValue(state.geometry_rotation)
+        self.geometry_rotation.valueChanged.connect(lambda value: self.set_parameter("geometry_rotation", value))
+        form.addRow("Поворот:", self.geometry_rotation)
 
         self.plane = QComboBox()
         self.plane.addItems([
@@ -1045,6 +1079,7 @@ class Controls(QWidget):
         self.plane.currentIndexChanged.connect(lambda value: self.set_parameter("plane", value))
         form.addRow("Плоскость X / Y:", self.plane)
 
+        self.fixed_spins = []
         for label, name in [("Фикс. Re(c):", "fixed_c_x"),
                             ("Фикс. Im(c):", "fixed_c_y"),
                             ("Фикс. Re(z₀):", "fixed_z_x"),
@@ -1056,6 +1091,7 @@ class Controls(QWidget):
             spin.setValue(getattr(state, name))
             spin.valueChanged.connect(lambda value, key=name: self.set_parameter(key, value))
             form.addRow(label, spin)
+            self.fixed_spins.append(spin)
 
         # Iterations
 
@@ -1222,6 +1258,7 @@ class Controls(QWidget):
         # ----------------------------------------------------
 
         presets_box = QGroupBox("Пресеты")
+        self.presets_box = presets_box
         presets_layout = QVBoxLayout(presets_box)
 
         presets = [
@@ -1269,6 +1306,7 @@ class Controls(QWidget):
         self.sync_timer = QTimer(self)
         self.sync_timer.timeout.connect(self.sync_from_state)
         self.sync_timer.start(200)
+        self.update_formula_controls()
 
     # ----------------------------------------------------
     # ZOOM <-> SLIDER
@@ -1324,6 +1362,43 @@ class Controls(QWidget):
     def set_parameter(self, name, value):
         setattr(self.state, name, value)
         self.fractal.update()
+
+    def change_formula(self, value):
+        previous = self.state.formula
+        if previous < 8:
+            self.complex_iterations = self.state.iterations
+        else:
+            self.geometry_iterations = self.state.iterations
+        self.state.formula = value
+        self.update_formula_controls()
+        self.fractal.update()
+
+    def update_formula_controls(self):
+        geometric = self.state.formula >= 8
+        self.iterations.blockSignals(True)
+        self.iterations.setRange(0, 16) if geometric else self.iterations.setRange(5, 2000)
+        self.iterations.setValue(self.geometry_iterations if geometric else self.complex_iterations)
+        self.iterations.blockSignals(False)
+        self.change_iterations(self.iterations.value())
+        self.geometry_ratio.blockSignals(True)
+        self.geometry_ratio.setRange(2.0 if self.state.formula == 8 else 3.0, 5.0)
+        self.geometry_ratio.setValue(self.triangle_ratio if self.state.formula == 8 else self.square_ratio)
+        self.geometry_ratio.blockSignals(False)
+        if geometric:
+            self.state.geometry_ratio = self.geometry_ratio.value()
+        self.geometry_ratio.setEnabled(geometric)
+        self.geometry_rotation.setEnabled(geometric)
+        for widget in [self.plane, *self.fixed_spins, self.normalization,
+                       self.strength_slider, self.strength_spin, self.allow_reflection,
+                       self.initial, self.color_mode, self.presets_box]:
+            widget.setEnabled(not geometric)
+
+    def change_geometry_ratio(self, value):
+        if self.state.formula == 8:
+            self.triangle_ratio = value
+        else:
+            self.square_ratio = value
+        self.set_parameter("geometry_ratio", value)
 
     def change_iterations(self, value):
         self.state.iterations = int(value)
