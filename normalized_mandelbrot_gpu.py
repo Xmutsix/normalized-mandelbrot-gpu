@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QGroupBox,
     QSplitter,
+    QScrollArea,
     QTextEdit,
     QMessageBox,
 )
@@ -150,6 +151,10 @@ uniform int u_color_mode;    // 0=average 1=final 2=activity 3=angle
 
 uniform float u_time;
 uniform bool u_animate;
+uniform int u_formula;
+uniform int u_plane;
+uniform vec2 u_fixed_c;
+uniform vec2 u_fixed_z;
 
 
 vec2 cmul(vec2 a, vec2 b)
@@ -171,7 +176,7 @@ float hash(vec2 p)
 }
 
 
-vec2 normalizeZ(vec2 z)
+vec2 normalizeZ(vec2 z, float strength)
 {
     if (u_normalization == 5)
         return z; // none
@@ -210,7 +215,7 @@ vec2 normalizeZ(vec2 z)
     // огромным, поэтому ограничиваем итоговый finalR разумным
     // потолком, чтобы избежать Inf/NaN на следующих шагах.
 
-    float finalR = mix(r, newR, u_strength);
+    float finalR = mix(r, newR, strength);
 
     if (!u_allow_reflection)
     {
@@ -255,7 +260,65 @@ void main()
             );
     }
 
-    vec2 c = u_center + (p + animOffset) * u_scale;
+    vec2 point = u_center + (p + animOffset) * u_scale;
+
+    // Geometric fractals live in the image plane, not in a complex
+    // parameter plane. Iterate inverse affine maps in a fixed domain.
+    if (u_formula >= 8)
+    {
+        bool inside = true;
+        int depth = 0;
+        int levels = min(u_iterations, 16);
+        if (u_formula == 8) // Sierpinski triangle: barycentric coordinates
+        {
+            vec2 q = vec2((point.x + 1.0) * 0.5 - (point.y + 1.0) * 0.25,
+                          (point.y + 1.0) * 0.5);
+            inside = q.x >= 0.0 && q.y >= 0.0 && q.x + q.y <= 1.0;
+            for (int i = 0; i < 16; i++)
+            {
+                if (!inside || i >= levels) break;
+                float third = 1.0 - q.x - q.y;
+                if (q.x >= 0.5) q = vec2(2.0 * q.x - 1.0, 2.0 * q.y);
+                else if (q.y >= 0.5) q = vec2(2.0 * q.x, 2.0 * q.y - 1.0);
+                else if (third >= 0.5) q *= 2.0;
+                else inside = false;
+                depth = i + 1;
+            }
+        }
+        else // Square-based fractals in [-1, 1]²
+        {
+            vec2 q = (point + 1.0) * 0.5;
+            inside = all(greaterThanEqual(q, vec2(0.0))) &&
+                     all(lessThanEqual(q, vec2(1.0)));
+            // The upper boundary belongs to the last cell, not a fourth cell.
+            q = min(q, vec2(0.99999994));
+            for (int i = 0; i < 16; i++)
+            {
+                if (!inside || i >= levels) break;
+                vec2 cell = floor(q * 3.0);
+                bool middleX = cell.x == 1.0;
+                bool middleY = cell.y == 1.0;
+                if (u_formula == 9 && middleX && middleY) inside = false; // carpet
+                if (u_formula == 10 && (middleX || middleY)) inside = false; // Cantor dust
+                if (u_formula == 11 && (middleX != middleY)) inside = false; // Vicsek cross
+                q = fract(q * 3.0);
+                depth = i + 1;
+            }
+        }
+        vec3 geometricColor = inside ? vec3(0.92, 0.95, 1.0) :
+            (depth == 0 ? vec3(0.015, 0.02, 0.04) :
+             hsv2rgb(0.55 + float(depth) * 0.035, 0.65, 0.16));
+        fragColor = vec4(geometricColor, 1.0);
+        return;
+    }
+
+    vec2 c = u_fixed_c;
+    float strength = u_strength;
+    if (u_plane == 0) c = point;
+    if (u_plane == 2) { c.x = point.x; strength = point.y; }
+    if (u_plane == 3) { c.y = point.x; strength = point.y; }
+    if (u_plane == 4) c.x = point.y;
+    if (u_plane == 5) c.y = point.y;
 
     vec2 z;
 
@@ -275,6 +338,12 @@ void main()
         z = vec2(rx, ry);
     }
 
+    // Dynamical and mixed planes explicitly specify z0, overriding the
+    // initial-value selector used by parameter planes.
+    if (u_plane == 1) z = point;
+    if (u_plane == 4) z = vec2(point.x, u_fixed_z.y);
+    if (u_plane == 5) z = vec2(u_fixed_z.x, point.x);
+
     float sumRadius = 0.0;
     float sumChange = 0.0;
     float previousRadius = 0.0;
@@ -282,17 +351,27 @@ void main()
     float angle = 0.0;
 
     int iters = u_iterations;
+    int escapeIteration = 0;
 
     for (int i = 0; i < 2048; i++)
     {
         if (i >= iters)
             break;
 
-        vec2 z2 = cmul(z, z);
-
-        vec2 next = z2 + c;
-
-        next = normalizeZ(next);
+        // Bound input before polynomial evaluation to prevent overflow.
+        z = clamp(z, vec2(-1.0e6), vec2(1.0e6));
+        vec2 w = z;
+        if (u_formula == 3 || u_formula == 5) w = abs(w);
+        if (u_formula == 4) w.y = -w.y;
+        if (u_formula == 6) w = vec2(abs(w.x), w.y);
+        vec2 power = cmul(w, w);
+        if (u_formula == 1) power = cmul(power, w);
+        if (u_formula == 2) power = cmul(power, power);
+        if (u_formula == 5) power = abs(power);
+        if (u_formula == 7) power.x = abs(power.x);
+        // Keep the normalization calculation finite even for z^4.
+        power = clamp(power, vec2(-1.0e12), vec2(1.0e12));
+        vec2 next = normalizeZ(power + c, strength);
 
         float r = length(next);
 
@@ -301,6 +380,9 @@ void main()
             r = 1.0e8;
             next = vec2(1.0e8, 0.0);
         }
+
+        if (escapeIteration == 0 && r > 4.0)
+            escapeIteration = i + 1;
 
         sumRadius += r;
 
@@ -336,6 +418,11 @@ void main()
     {
         hue = activity * 4.0;
         value = 0.1 + min(1.0, activity * 4.0);
+    }
+    else if (u_color_mode == 4)
+    {
+        hue = float(escapeIteration) * 0.025;
+        value = escapeIteration == 0 ? 0.0 : 1.0;
     }
     else
     {
@@ -383,6 +470,12 @@ class FractalState:
     color_mode: int = 0
 
     animate: bool = False
+    formula: int = 0
+    plane: int = 0
+    fixed_c_x: float = -0.8
+    fixed_c_y: float = 0.156
+    fixed_z_x: float = 0.0
+    fixed_z_y: float = 0.0
 
 
 # ============================================================
@@ -483,6 +576,10 @@ class MandelbrotWidget(QOpenGLWidget):
         self.loc_color_mode = -1
         self.loc_time = -1
         self.loc_animate = -1
+        self.loc_formula = -1
+        self.loc_plane = -1
+        self.loc_fixed_c = -1
+        self.loc_fixed_z = -1
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -634,6 +731,10 @@ class MandelbrotWidget(QOpenGLWidget):
             self.loc_color_mode = self.program.uniformLocation("u_color_mode")
             self.loc_time = self.program.uniformLocation("u_time")
             self.loc_animate = self.program.uniformLocation("u_animate")
+            self.loc_formula = self.program.uniformLocation("u_formula")
+            self.loc_plane = self.program.uniformLocation("u_plane")
+            self.loc_fixed_c = self.program.uniformLocation("u_fixed_c")
+            self.loc_fixed_z = self.program.uniformLocation("u_fixed_z")
 
             log(
                 "Uniform locations: "
@@ -758,6 +859,11 @@ class MandelbrotWidget(QOpenGLWidget):
             functions.glUniform1i(
                 self.loc_animate, int(bool(self.state.animate))
             )
+
+            functions.glUniform1i(self.loc_formula, self.state.formula)
+            functions.glUniform1i(self.loc_plane, self.state.plane)
+            functions.glUniform2f(self.loc_fixed_c, self.state.fixed_c_x, self.state.fixed_c_y)
+            functions.glUniform2f(self.loc_fixed_z, self.state.fixed_z_x, self.state.fixed_z_y)
 
             # GL_TRIANGLES
             functions.glDrawArrays(0x0004, 0, 3)
@@ -889,7 +995,7 @@ class Controls(QWidget):
 
     STRENGTH_MAX = 10000.0
     STRENGTH_SLIDER_MIN = -1000
-    STRENGTH_SLIDER_MAX = 10000
+    STRENGTH_SLIDER_MAX = 1000
 
     def __init__(self, state, fractal):
         super().__init__()
@@ -915,6 +1021,41 @@ class Controls(QWidget):
 
         params_box = QGroupBox("Параметры")
         form = QFormLayout(params_box)
+
+        self.formula = QComboBox()
+        self.formula.addItems([
+            "Квадратичный (Mandelbrot / Julia)", "Кубический", "Четвёртая степень",
+            "Burning Ship", "Tricorn", "Buffalo", "Perpendicular Ship", "Celtic",
+            "Треугольник Серпинского", "Ковёр Серпинского", "Пыль Кантора", "Фрактал Виксека",
+        ])
+        self.formula.setCurrentIndex(state.formula)
+        self.formula.currentIndexChanged.connect(lambda value: self.set_parameter("formula", value))
+        form.addRow("Фрактал:", self.formula)
+        geometry_help = QLabel("Геометрические фракталы используют только камеру и число итераций (макс. 16).")
+        geometry_help.setWordWrap(True)
+        form.addRow("", geometry_help)
+
+        self.plane = QComboBox()
+        self.plane.addItems([
+            "c: Re / Im (параметры)", "z₀: Re / Im (Julia)",
+            "Re(c) / сила", "Im(c) / сила",
+            "Re(z₀) / Re(c)", "Im(z₀) / Im(c)",
+        ])
+        self.plane.setCurrentIndex(state.plane)
+        self.plane.currentIndexChanged.connect(lambda value: self.set_parameter("plane", value))
+        form.addRow("Плоскость X / Y:", self.plane)
+
+        for label, name in [("Фикс. Re(c):", "fixed_c_x"),
+                            ("Фикс. Im(c):", "fixed_c_y"),
+                            ("Фикс. Re(z₀):", "fixed_z_x"),
+                            ("Фикс. Im(z₀):", "fixed_z_y")]:
+            spin = QDoubleSpinBox()
+            spin.setRange(-10000.0, 10000.0)
+            spin.setDecimals(6)
+            spin.setSingleStep(0.01)
+            spin.setValue(getattr(state, name))
+            spin.valueChanged.connect(lambda value, key=name: self.set_parameter(key, value))
+            form.addRow(label, spin)
 
         # Iterations
 
@@ -1038,6 +1179,7 @@ class Controls(QWidget):
                 "Последний радиус",
                 "Активность",
                 "Угол",
+                "Время выхода (радиус 4)",
             ]
         )
         self.color_mode.setCurrentIndex(self.state.color_mode)
@@ -1179,6 +1321,10 @@ class Controls(QWidget):
     # HANDLERS
     # ----------------------------------------------------
 
+    def set_parameter(self, name, value):
+        setattr(self.state, name, value)
+        self.fractal.update()
+
     def change_iterations(self, value):
         self.state.iterations = int(value)
         self.iteration_value.setText(str(value))
@@ -1311,7 +1457,12 @@ class MainWindow(QMainWindow):
         self.controls.setMaximumWidth(460)
 
         top = QSplitter(Qt.Horizontal)
-        top.addWidget(self.controls)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.controls)
+        scroll.setMinimumWidth(380)
+        scroll.setMaximumWidth(480)
+        top.addWidget(scroll)
         top.addWidget(self.fractal)
         top.setSizes([350, 1100])
         top.setStretchFactor(1, 1)
