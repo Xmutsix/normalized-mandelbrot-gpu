@@ -2,6 +2,7 @@
 import ast
 import os
 import pathlib
+import struct
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -17,10 +18,25 @@ TREE = ast.parse(SOURCE.read_text(encoding="utf-8"))
 SHADERS = {node.targets[0].id: ast.literal_eval(node.value)
            for node in TREE.body if isinstance(node, ast.Assign)
            and isinstance(node.targets[0], ast.Name)
-           and node.targets[0].id in ("VERTEX_SHADER", "FRAGMENT_SHADER")}
+           and node.targets[0].id in ("VERTEX_SHADER", "FRAGMENT_SHADER", "DISPLAY_SHADER")}
+
+
+# Test the sampling sequence without importing Qt or creating an OpenGL context.
+sequence_namespace = {}
+sequence_nodes = [n for n in TREE.body if isinstance(n, ast.FunctionDef)
+                  and n.name in ("halton", "sample_offset")]
+exec(compile(ast.Module(body=sequence_nodes, type_ignores=[]), str(SOURCE), "exec"), sequence_namespace)
 
 
 class SourceTest(unittest.TestCase):
+    def test_subpixel_sequence_is_bounded_and_reproducible(self):
+        offset = sequence_namespace["sample_offset"]
+        self.assertEqual(offset(0), (0.0, 0.0))
+        points = [offset(i) for i in range(64)]
+        self.assertEqual(len(set(points)), 64)
+        self.assertTrue(all(-0.5 <= x < 0.5 and -0.5 <= y < 0.5 for x, y in points))
+
+
     def test_shader_contains_all_formula_and_plane_branches(self):
         shader = SHADERS["FRAGMENT_SHADER"]
         for index in range(1, 8):
@@ -86,11 +102,16 @@ class ShaderTest(unittest.TestCase):
                         u_time=0., u_animate=False, u_formula=0, u_plane=0,
                         u_fixed_c=(-0.8, 0.156), u_fixed_z=(0., 0.),
                         u_geometry_ratio=2. if overrides.get("u_formula") == 8 else 3.,
-                        u_geometry_rotation=0.)
+                        u_geometry_rotation=0., u_jitter=(0., 0.), u_sample_count=0,
+                        u_history=0, u_palette=0, u_color_low=(0., 0., 0.),
+                        u_color_high=(1., 1., 1.), u_threshold=0.5)
+        history_color = overrides.pop("history_color", (0., 0., 0., 1.))
         defaults.update(overrides)
         for name, value in defaults.items():
             self.program[name].value = value
         size = tuple(int(v) for v in defaults["u_resolution"])
+        history = self.ctx.texture(size, 4, data=struct.pack("4f", *history_color) * (size[0] * size[1]), dtype="f4")
+        history.use(location=0)
         texture = self.ctx.texture(size, 4)
         framebuffer = self.ctx.framebuffer(color_attachments=[texture])
         framebuffer.use()
@@ -98,6 +119,7 @@ class ShaderTest(unittest.TestCase):
         data = framebuffer.read(components=3)
         framebuffer.release()
         texture.release()
+        history.release()
         return data
 
     def test_formulas_and_planes_produce_distinct_images(self):
@@ -112,7 +134,7 @@ class ShaderTest(unittest.TestCase):
         def pixel(formula, x, y):
             return self.render(u_formula=formula, u_center=(x, y),
                                u_resolution=(1., 1.), u_iterations=1)
-        white = bytes((235, 242, 255))
+        white = bytes((255, 255, 255))
         self.assertEqual(pixel(8, -0.7, -0.8), white)
         self.assertNotEqual(pixel(8, -0.1, -0.4), white)
         self.assertEqual(pixel(9, -0.8, -0.8), white)
@@ -135,8 +157,42 @@ class ShaderTest(unittest.TestCase):
             self.assertEqual(deeper, self.render(u_formula=formula, u_iterations=3,
                                                   u_strength=-30., u_plane=3))
 
+    def test_running_average_uses_history_and_reset_ignores_it(self):
+        args = dict(u_formula=9, u_center=(3., 3.), u_resolution=(1., 1.),
+                    u_palette=1, history_color=(1., 1., 1., 1.))
+        self.assertEqual(self.render(**args, u_sample_count=0), bytes((0, 0, 0)))
+        self.assertEqual(self.render(**args, u_sample_count=1), bytes((128, 128, 128)))
+
+    def test_display_strict_binary_and_grayscale(self):
+        program = self.ctx.program(vertex_shader=SHADERS["VERTEX_SHADER"], fragment_shader=SHADERS["DISPLAY_SHADER"])
+        vao = self.ctx.vertex_array(program, [])
+        source = self.ctx.texture((2, 1), 4, data=struct.pack("8f", .25, .25, .25, 1., .75, .75, .75, 1.), dtype="f4")
+        result = self.ctx.texture((2, 1), 4)
+        framebuffer = self.ctx.framebuffer(color_attachments=[result])
+        framebuffer.use()
+        source.use(location=0)
+        program["u_image"].value = 0
+        program["u_binary"].value = True
+        vao.render(vertices=3)
+        self.assertEqual(framebuffer.read(components=3), bytes((0, 0, 0, 255, 255, 255)))
+        program["u_binary"].value = False
+        vao.render(vertices=3)
+        data = framebuffer.read(components=3)
+        self.assertTrue(0 < data[0] < data[3] < 255)
+        framebuffer.release(); result.release(); source.release(); vao.release(); program.release()
+
+    def test_palette_modes_and_jitter(self):
+        binary = self.render(u_formula=9, u_iterations=2, u_palette=1)
+        self.assertTrue(set(binary).issubset({0, 255}))
+        gray = self.render(u_palette=2)
+        self.assertTrue(all(gray[i] == gray[i+1] == gray[i+2] for i in range(0, len(gray), 3)))
+        self.assertNotEqual(self.render(u_formula=9, u_iterations=4),
+                            self.render(u_formula=9, u_iterations=4, u_jitter=(0.4, 0.3)))
+        self.assertNotEqual(self.render(u_color_high=(1., 0., 0.)),
+                            self.render(u_color_high=(0., 0., 1.)))
+
     def test_escape_coloring_and_fixed_parameters(self):
-        image = self.render(u_normalization=5, u_color_mode=4)
+        image = self.render(u_normalization=5, u_color_mode=4, u_palette=1)
         self.assertIn(b'\x00\x00\x00', image)
         self.assertTrue(any(image))
         self.assertNotEqual(self.render(u_plane=1),

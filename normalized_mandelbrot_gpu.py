@@ -8,11 +8,13 @@ import logging
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, QTimer, QPoint
-from PySide6.QtGui import QSurfaceFormat
+from PySide6.QtGui import QSurfaceFormat, QColor
 from PySide6.QtOpenGL import (
     QOpenGLShader,
     QOpenGLShaderProgram,
     QOpenGLVertexArrayObject,
+    QOpenGLFramebufferObject,
+    QOpenGLFramebufferObjectFormat,
 )
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
@@ -34,6 +36,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QTextEdit,
     QMessageBox,
+    QColorDialog,
 )
 
 
@@ -157,6 +160,13 @@ uniform vec2 u_fixed_c;
 uniform vec2 u_fixed_z;
 uniform float u_geometry_ratio;
 uniform float u_geometry_rotation;
+uniform vec2 u_jitter;
+uniform sampler2D u_history;
+uniform int u_sample_count;
+uniform int u_palette;
+uniform vec3 u_color_low;
+uniform vec3 u_color_high;
+uniform float u_threshold;
 
 
 vec2 cmul(vec2 a, vec2 b)
@@ -244,11 +254,36 @@ vec3 hsv2rgb(float h, float s, float v)
 }
 
 
+// Palette colors are supplied in sRGB, converted to linear before averaging.
+vec3 toLinear(vec3 c)
+{
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)),
+               step(vec3(0.04045), c));
+}
+
+vec3 paint(float value, bool binaryValue)
+{
+    value = clamp(value, 0.0, 1.0);
+    if (u_palette == 1) return vec3(binaryValue ? 1.0 : 0.0);
+    if (u_palette == 2) return vec3(value);
+    return mix(toLinear(u_color_low), toLinear(u_color_high), value);
+}
+
+void writeSample(vec3 color)
+{
+    if (u_sample_count == 0) fragColor = vec4(color, 1.0);
+    else
+    {
+        vec3 previous = texelFetch(u_history, ivec2(gl_FragCoord.xy), 0).rgb;
+        fragColor = vec4(previous + (color - previous) / float(u_sample_count + 1), 1.0);
+    }
+}
+
 void main()
 {
     float aspect = u_resolution.x / max(u_resolution.y, 1.0);
 
-    vec2 p = v_uv * 2.0 - 1.0;
+    vec2 p = (v_uv + u_jitter / u_resolution) * 2.0 - 1.0;
     p.x *= aspect;
 
     vec2 animOffset = vec2(0.0);
@@ -315,8 +350,7 @@ void main()
                 q = local;
             }
         }
-        vec3 geometricColor = inside ? vec3(0.92, 0.95, 1.0) : vec3(0.015, 0.02, 0.04);
-        fragColor = vec4(geometricColor, 1.0);
+        writeSample(paint(inside ? 1.0 : 0.0, inside));
         return;
     }
 
@@ -360,6 +394,7 @@ void main()
 
     int iters = u_iterations;
     int escapeIteration = 0;
+    float escapeRadius = 4.0;
 
     for (int i = 0; i < 2048; i++)
     {
@@ -390,7 +425,10 @@ void main()
         }
 
         if (escapeIteration == 0 && r > 4.0)
+        {
             escapeIteration = i + 1;
+            escapeRadius = r;
+        }
 
         sumRadius += r;
 
@@ -409,45 +447,60 @@ void main()
     float average = sumRadius / itersF;
     float activity = sumChange / itersF;
 
-    float hue;
-    float value;
-
-    if (u_color_mode == 0)
-    {
-        hue = average * 1.5;
-        value = 0.1 + min(1.0, average * 2.0);
-    }
-    else if (u_color_mode == 1)
-    {
-        hue = lastRadius * 1.5;
-        value = 0.1 + min(1.0, lastRadius * 0.9);
-    }
-    else if (u_color_mode == 2)
-    {
-        hue = activity * 4.0;
-        value = 0.1 + min(1.0, activity * 4.0);
-    }
-    else if (u_color_mode == 4)
-    {
-        hue = float(escapeIteration) * 0.025;
-        value = escapeIteration == 0 ? 0.0 : 1.0;
-    }
+    float scalar;
+    if (u_color_mode == 0) scalar = 1.0 - exp(-average);
+    else if (u_color_mode == 1) scalar = 1.0 - exp(-lastRadius);
+    else if (u_color_mode == 2) scalar = 1.0 - exp(-activity * 2.0);
+    else if (u_color_mode == 3) scalar = (angle + 3.14159265) / 6.2831853;
     else
     {
-        hue = (angle + 3.14159265) / (2.0 * 3.14159265);
-        value = 0.2 + min(1.0, average * 0.8);
+        // Continuous escape-time estimate; for normalized orbits it is an
+        // artistic interpolation, not a proof of mathematical membership.
+        float power = u_formula == 1 ? 3.0 : (u_formula == 2 ? 4.0 : 2.0);
+        float smoothEscape = float(escapeIteration) + 1.0 -
+            log(max(log(max(escapeRadius, 4.0)) / log(4.0), 1e-6)) / log(power);
+        scalar = escapeIteration == 0 ? 0.0 : 1.0 - exp(-max(smoothEscape, 0.0) * 0.08);
     }
-
-    if (average < 0.01)
-    {
-        value *= 0.1;
-    }
-
-    vec3 color = hsv2rgb(hue, 0.9, clamp(value, 0.0, 1.0));
-
-    fragColor = vec4(color, 1.0);
+    bool binaryValue = u_color_mode == 4 ? escapeIteration == 0 : scalar >= u_threshold;
+    writeSample(paint(scalar, binaryValue));
 }
 """
+
+
+DISPLAY_SHADER = """
+#version 330 core
+out vec4 fragColor;
+uniform sampler2D u_image;
+uniform bool u_binary;
+void main()
+{
+    vec3 linearColor = clamp(texelFetch(u_image, ivec2(gl_FragCoord.xy), 0).rgb, 0.0, 1.0);
+    if (u_binary) {
+        // Threshold after accumulation: the final output really is only black or white.
+        float b = linearColor.r >= 0.5 ? 1.0 : 0.0;
+        fragColor = vec4(vec3(b), 1.0);
+    } else {
+        vec3 srgb = mix(12.92 * linearColor,
+                        1.055 * pow(linearColor, vec3(1.0 / 2.4)) - 0.055,
+                        step(vec3(0.0031308), linearColor));
+        fragColor = vec4(srgb, 1.0);
+    }
+}
+"""
+
+
+def halton(index, base):
+    result, factor = 0.0, 1.0
+    while index:
+        factor /= base
+        result += factor * (index % base)
+        index //= base
+    return result
+
+
+def sample_offset(index):
+    # Centered first sample gives immediate usable feedback when interacting.
+    return (0.0, 0.0) if index == 0 else (halton(index, 2) - 0.5, halton(index, 3) - 0.5)
 
 
 # ============================================================
@@ -486,6 +539,11 @@ class FractalState:
     fixed_z_y: float = 0.0
     geometry_ratio: float = 2.0
     geometry_rotation: float = 0.0
+    samples: int = 32
+    palette: int = 0
+    color_low: tuple = (0.025, 0.035, 0.08)
+    color_high: tuple = (0.92, 0.68, 0.36)
+    threshold: float = 0.5
 
 
 # ============================================================
@@ -572,6 +630,11 @@ class MandelbrotWidget(QOpenGLWidget):
 
         self.program = None
         self.vao = None
+        self.display_program = None
+        self.history = []
+        self.history_size = None
+        self.sample_count = 0
+        self.history_key = None
         self.opengl_ready = False
         self.failed = False
 
@@ -617,8 +680,6 @@ class MandelbrotWidget(QOpenGLWidget):
 
     def tick(self):
         self.elapsed += 0.016
-        self.frame_counter += 1
-
         now = time.monotonic()
 
         if now - self.last_fps_time >= 1.0:
@@ -630,12 +691,13 @@ class MandelbrotWidget(QOpenGLWidget):
 
             try:
                 self.window().setWindowTitle(
-                    f"NetBrot | {self.fps:.0f} FPS | GPU"
+                    f"NetBrot | {self.fps:.0f} FPS | выборок: {self.sample_count}/{1 if self.state.animate else self.state.samples}"
                 )
             except Exception:
                 pass
 
-        self.update()
+        if self.state.animate or self.sample_count < self.state.samples:
+            self.update()
 
     # --------------------------------------------------------
     # OPENGL INIT
@@ -718,6 +780,13 @@ class MandelbrotWidget(QOpenGLWidget):
                 return
 
             log("Shader program LINK OK.")
+            self.display_program = QOpenGLShaderProgram(self)
+            if not self.display_program.addShaderFromSourceCode(QOpenGLShader.Vertex, VERTEX_SHADER):
+                raise RuntimeError(self.display_program.log())
+            if not self.display_program.addShaderFromSourceCode(QOpenGLShader.Fragment, DISPLAY_SHADER):
+                raise RuntimeError(self.display_program.log())
+            if not self.display_program.link():
+                raise RuntimeError(self.display_program.log())
 
             functions.glClearColor(0.01, 0.01, 0.015, 1.0)
 
@@ -799,7 +868,22 @@ class MandelbrotWidget(QOpenGLWidget):
     # RENDER
     # --------------------------------------------------------
 
+    def ensure_history(self, width, height):
+        if self.history_size == (width, height) and len(self.history) == 2:
+            return
+        self.history = []
+        fmt = QOpenGLFramebufferObjectFormat()
+        fmt.setInternalTextureFormat(0x8814)  # GL_RGBA32F
+        buffers = [QOpenGLFramebufferObject(width, height, fmt) for _ in range(2)]
+        if not all(buffer.isValid() for buffer in buffers):
+            raise RuntimeError("Не удалось создать RGBA32F буферы накопления")
+        self.history = buffers
+        self.history_size = (width, height)
+        self.sample_count = 0
+        self.history_key = None
+
     def paintGL(self):
+        self.frame_counter += 1
         if not self.opengl_ready:
             return
 
@@ -820,7 +904,20 @@ class MandelbrotWidget(QOpenGLWidget):
             height = max(1, int(self.height() * dpr))
 
             functions.glViewport(0, 0, width, height)
-            functions.glClear(0x00004000)
+            self.ensure_history(width, height)
+            key = (width, height, tuple(vars(self.state).items()))
+            if key != self.history_key or self.state.animate:
+                self.sample_count = 0
+                self.history_key = key
+            target = 1 if self.state.animate else max(1, self.state.samples)
+            if self.sample_count >= target:
+                self.display_history(functions)
+                return
+            index = self.sample_count % 2
+            if not self.history[index].bind():
+                raise RuntimeError("Не удалось привязать буфер накопления")
+            functions.glDisable(0x0BE2)  # GL_BLEND
+            functions.glDisable(0x0B71)  # GL_DEPTH_TEST
 
             if not self.program.bind():
                 raise RuntimeError(
@@ -882,11 +979,21 @@ class MandelbrotWidget(QOpenGLWidget):
             functions.glUniform1f(self.loc_geometry_ratio, self.state.geometry_ratio)
             functions.glUniform1f(self.loc_geometry_rotation, math.radians(self.state.geometry_rotation))
 
-            # GL_TRIANGLES
+            offset = sample_offset(self.sample_count) if target > 1 else (0.0, 0.0)
+            functions.glUniform2f(self.program.uniformLocation("u_jitter"), *offset)
+            functions.glUniform1i(self.program.uniformLocation("u_sample_count"), self.sample_count)
+            functions.glUniform1i(self.program.uniformLocation("u_palette"), self.state.palette)
+            functions.glUniform1f(self.program.uniformLocation("u_threshold"), self.state.threshold)
+            functions.glUniform3f(self.program.uniformLocation("u_color_low"), *self.state.color_low)
+            functions.glUniform3f(self.program.uniformLocation("u_color_high"), *self.state.color_high)
+            functions.glActiveTexture(0x84C0)  # GL_TEXTURE0
+            functions.glBindTexture(0x0DE1, self.history[1 - index].texture())
+            functions.glUniform1i(self.program.uniformLocation("u_history"), 0)
             functions.glDrawArrays(0x0004, 0, 3)
-
             self.vao.release()
             self.program.release()
+            self.sample_count += 1
+            self.display_history(functions)
 
         except Exception:
             text = traceback.format_exc()
@@ -905,6 +1012,20 @@ class MandelbrotWidget(QOpenGLWidget):
                     self.program.release()
             except Exception:
                 pass
+
+    def display_history(self, functions):
+        # QOpenGLWidget renders into its own FBO, not framebuffer zero.
+        functions.glBindFramebuffer(0x8D40, self.defaultFramebufferObject())
+        if not self.display_program.bind():
+            raise RuntimeError(self.display_program.log())
+        self.vao.bind()
+        functions.glActiveTexture(0x84C0)
+        functions.glBindTexture(0x0DE1, self.history[(self.sample_count - 1) % 2].texture())
+        functions.glUniform1i(self.display_program.uniformLocation("u_image"), 0)
+        functions.glUniform1i(self.display_program.uniformLocation("u_binary"), int(self.state.palette == 1))
+        functions.glDrawArrays(0x0004, 0, 3)
+        self.vao.release()
+        self.display_program.release()
 
     # ========================================================
     # CAMERA
@@ -1223,6 +1344,31 @@ class Controls(QWidget):
 
         form.addRow("Окрашивание:", self.color_mode)
 
+        # Sampling and palette are independent from the orbit statistic.
+        self.samples = QComboBox()
+        for count in (1, 8, 16, 32, 64):
+            self.samples.addItem(f"{count} выборок", count)
+        self.samples.setCurrentIndex(self.samples.findData(state.samples))
+        self.samples.currentIndexChanged.connect(lambda _: self.set_parameter("samples", self.samples.currentData()))
+        form.addRow("Сглаживание:", self.samples)
+
+        self.palette = QComboBox()
+        self.palette.addItems(["Своя палитра", "Чёрно-белый (строго)", "Чёрно-белый градиент"])
+        self.palette.setCurrentIndex(state.palette)
+        self.palette.currentIndexChanged.connect(lambda value: self.set_parameter("palette", value))
+        form.addRow("Палитра:", self.palette)
+        for label, name in [("Тёмный цвет:", "color_low"), ("Светлый цвет:", "color_high")]:
+            button = QPushButton()
+            self.update_color_button(button, getattr(state, name))
+            button.clicked.connect(lambda checked=False, key=name, btn=button: self.choose_color(key, btn))
+            form.addRow(label, button)
+        self.threshold = QDoubleSpinBox()
+        self.threshold.setRange(0.0, 1.0)
+        self.threshold.setSingleStep(0.05)
+        self.threshold.setValue(state.threshold)
+        self.threshold.valueChanged.connect(lambda value: self.set_parameter("threshold", value))
+        form.addRow("Порог Ч/Б:", self.threshold)
+
         # Center X / Y
 
         self.center_x = QDoubleSpinBox()
@@ -1358,6 +1504,20 @@ class Controls(QWidget):
     # ----------------------------------------------------
     # HANDLERS
     # ----------------------------------------------------
+
+    @staticmethod
+    def update_color_button(button, rgb):
+        color = QColor.fromRgbF(*rgb)
+        button.setText(color.name())
+        button.setStyleSheet(f"background-color: {color.name()}; color: {'black' if color.lightnessF() > 0.5 else 'white'};")
+
+    def choose_color(self, name, button):
+        current = QColor.fromRgbF(*getattr(self.state, name))
+        color = QColorDialog.getColor(current, self, "Выберите цвет")
+        if color.isValid():
+            rgb = (color.redF(), color.greenF(), color.blueF())
+            self.set_parameter(name, rgb)
+            self.update_color_button(button, rgb)
 
     def set_parameter(self, name, value):
         setattr(self.state, name, value)
