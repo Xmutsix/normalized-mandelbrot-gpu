@@ -5,6 +5,8 @@ import pathlib
 import struct
 import unittest
 
+from node_graph import make_preset, compile_glsl
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
@@ -56,6 +58,19 @@ class ControlsTest(unittest.TestCase):
     def setUpClass(cls):
         cls.qt = QApplication.instance() or QApplication([])
 
+    def test_graph_editor_connections_and_cancel(self):
+        from graph_editor import GraphEditor
+        dialog = GraphEditor(make_preset('mandelbrot'))
+        dialog.port_clicked(0, None)
+        dialog.port_clicked(3, 0)
+        self.assertEqual(dialog.items_by_id[3].data['inputs'][0], 0)
+        dialog.items_by_id[1].setSelected(True)
+        dialog.delete_selected()
+        self.assertNotIn(1, dialog.items_by_id)
+        dialog.use_preset('burning_ship')
+        self.assertIn('abs(n0)', compile_glsl(dialog.graph))
+        dialog.close()
+
     def test_new_controls_update_state(self):
         state = app.FractalState()
         controls = app.Controls(state, QWidget())
@@ -92,7 +107,8 @@ class ShaderTest(unittest.TestCase):
             cls.ctx = moderngl.create_standalone_context(backend="egl", require=330)
         except Exception as exc:
             raise unittest.SkipTest(f"EGL/moderngl unavailable: {exc}")
-        cls.program = cls.ctx.program(vertex_shader=SHADERS["VERTEX_SHADER"], fragment_shader=SHADERS["FRAGMENT_SHADER"])
+        fragment = SHADERS["FRAGMENT_SHADER"].replace('// CUSTOM_GRAPH_BODY', compile_glsl(make_preset('mandelbrot')))
+        cls.program = cls.ctx.program(vertex_shader=SHADERS["VERTEX_SHADER"], fragment_shader=fragment)
         cls.vao = cls.ctx.vertex_array(cls.program, [])
 
     def render(self, **overrides):
@@ -121,6 +137,9 @@ class ShaderTest(unittest.TestCase):
         texture.release()
         history.release()
         return data
+
+    def test_custom_mandelbrot_matches_builtin(self):
+        self.assertEqual(self.render(u_formula=0), self.render(u_formula=12))
 
     def test_formulas_and_planes_produce_distinct_images(self):
         formulas = {self.render(u_formula=i) for i in range(8)}
