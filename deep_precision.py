@@ -84,3 +84,16 @@ def fp64_shader(source):
     marker = '    // Geometric fractals live in the image plane'
     if marker not in source: raise ValueError('Shader geometry marker missing')
     return source.replace(marker, branch + '\n' + marker, 1)
+
+
+def supports_fp64(values):
+    return (values['formula'] < 8 and values['plane'] in (0, 1)
+            and values['normalization'] in (0, 5) and values['initial'] != 2)
+
+
+def unsupported_times(timeline, baseline):
+    """Check every interval boundary of discrete modes, including time zero."""
+    times = {0.0}
+    for name in ('formula', 'plane', 'normalization', 'initial'):
+        times.update(key.time for key in timeline.tracks.get(name, []) if key.time < timeline.duration)
+    return [t for t in sorted(times) if not supports_fp64(timeline.evaluate(t, baseline))]
