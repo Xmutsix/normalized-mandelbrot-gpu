@@ -7,6 +7,9 @@ import logging
 
 from dataclasses import dataclass
 
+from node_graph import compile_glsl, make_preset
+from graph_editor import GraphEditor
+
 from PySide6.QtCore import Qt, QTimer, QPoint
 from PySide6.QtGui import QSurfaceFormat, QColor
 from PySide6.QtOpenGL import (
@@ -178,6 +181,11 @@ vec2 cmul(vec2 a, vec2 b)
 }
 
 
+vec2 customOrbit(vec2 z, vec2 c)
+{
+    // CUSTOM_GRAPH_BODY
+}
+
 float hash(vec2 p)
 {
     return fract(
@@ -301,7 +309,7 @@ void main()
 
     // Geometric fractals live in the image plane, not in a complex
     // parameter plane. Iterate inverse affine maps in a fixed domain.
-    if (u_formula >= 8)
+    if (u_formula >= 8 && u_formula <= 11)
     {
         float cs = cos(u_geometry_rotation);
         float sn = sin(u_geometry_rotation);
@@ -414,7 +422,8 @@ void main()
         if (u_formula == 7) power.x = abs(power.x);
         // Keep the normalization calculation finite even for z^4.
         power = clamp(power, vec2(-1.0e12), vec2(1.0e12));
-        vec2 next = normalizeZ(power + c, strength);
+        vec2 rawNext = u_formula == 12 ? customOrbit(z, c) : power + c;
+        vec2 next = normalizeZ(rawNext, strength);
 
         float r = length(next);
 
@@ -544,6 +553,7 @@ class FractalState:
     color_low: tuple = (0.025, 0.035, 0.08)
     color_high: tuple = (0.92, 0.68, 0.36)
     threshold: float = 0.5
+    custom_revision: int = 0
 
 
 # ============================================================
@@ -627,6 +637,7 @@ class MandelbrotWidget(QOpenGLWidget):
 
         self.state = state
         self.debug_panel = debug_panel
+        self.custom_graph = make_preset('mandelbrot')
 
         self.program = None
         self.vao = None
@@ -759,7 +770,7 @@ class MandelbrotWidget(QOpenGLWidget):
 
             log("Компиляция fragment shader...")
             fragment_ok = self.program.addShaderFromSourceCode(
-                QOpenGLShader.Fragment, FRAGMENT_SHADER
+                QOpenGLShader.Fragment, self.custom_shader_source(self.custom_graph)
             )
 
             if not fragment_ok:
@@ -799,25 +810,7 @@ class MandelbrotWidget(QOpenGLWidget):
 
             log("VAO создан.")
 
-            self.loc_resolution = self.program.uniformLocation("u_resolution")
-            self.loc_center = self.program.uniformLocation("u_center")
-            self.loc_scale = self.program.uniformLocation("u_scale")
-            self.loc_iterations = self.program.uniformLocation("u_iterations")
-            self.loc_normalization = self.program.uniformLocation("u_normalization")
-            self.loc_strength = self.program.uniformLocation("u_strength")
-            self.loc_allow_reflection = self.program.uniformLocation(
-                "u_allow_reflection"
-            )
-            self.loc_initial = self.program.uniformLocation("u_initial")
-            self.loc_color_mode = self.program.uniformLocation("u_color_mode")
-            self.loc_time = self.program.uniformLocation("u_time")
-            self.loc_animate = self.program.uniformLocation("u_animate")
-            self.loc_formula = self.program.uniformLocation("u_formula")
-            self.loc_plane = self.program.uniformLocation("u_plane")
-            self.loc_fixed_c = self.program.uniformLocation("u_fixed_c")
-            self.loc_fixed_z = self.program.uniformLocation("u_fixed_z")
-            self.loc_geometry_ratio = self.program.uniformLocation("u_geometry_ratio")
-            self.loc_geometry_rotation = self.program.uniformLocation("u_geometry_rotation")
+            self.refresh_uniform_locations()
 
             log(
                 "Uniform locations: "
@@ -845,6 +838,61 @@ class MandelbrotWidget(QOpenGLWidget):
             log("initializeGL() EXCEPTION:\n" + text, logging.ERROR)
             self.failed = True
             self.debug_panel.set_status("ОШИБКА initializeGL")
+
+    @staticmethod
+    def custom_shader_source(graph):
+        return FRAGMENT_SHADER.replace('// CUSTOM_GRAPH_BODY', compile_glsl(graph))
+
+    def refresh_uniform_locations(self):
+        self.loc_resolution = self.program.uniformLocation("u_resolution")
+        self.loc_center = self.program.uniformLocation("u_center")
+        self.loc_scale = self.program.uniformLocation("u_scale")
+        self.loc_iterations = self.program.uniformLocation("u_iterations")
+        self.loc_normalization = self.program.uniformLocation("u_normalization")
+        self.loc_strength = self.program.uniformLocation("u_strength")
+        self.loc_allow_reflection = self.program.uniformLocation(
+            "u_allow_reflection"
+        )
+        self.loc_initial = self.program.uniformLocation("u_initial")
+        self.loc_color_mode = self.program.uniformLocation("u_color_mode")
+        self.loc_time = self.program.uniformLocation("u_time")
+        self.loc_animate = self.program.uniformLocation("u_animate")
+        self.loc_formula = self.program.uniformLocation("u_formula")
+        self.loc_plane = self.program.uniformLocation("u_plane")
+        self.loc_fixed_c = self.program.uniformLocation("u_fixed_c")
+        self.loc_fixed_z = self.program.uniformLocation("u_fixed_z")
+        self.loc_geometry_ratio = self.program.uniformLocation("u_geometry_ratio")
+        self.loc_geometry_rotation = self.program.uniformLocation("u_geometry_rotation")
+
+    def apply_custom_graph(self, graph):
+        # Compile and link a replacement before discarding the working program.
+        source = self.custom_shader_source(graph)
+        if not self.opengl_ready or not self.context():
+            raise RuntimeError('OpenGL ещё не готов. Повторите после запуска рендерера.')
+        self.makeCurrent()
+        candidate = QOpenGLShaderProgram(self)
+        try:
+            if not candidate.addShaderFromSourceCode(QOpenGLShader.Vertex, VERTEX_SHADER):
+                raise RuntimeError(candidate.log())
+            if not candidate.addShaderFromSourceCode(QOpenGLShader.Fragment, source):
+                raise RuntimeError(candidate.log())
+            if not candidate.link():
+                raise RuntimeError(candidate.log())
+            old = self.program
+            self.program = candidate
+            self.refresh_uniform_locations()
+            self.custom_graph = graph
+            self.state.custom_revision += 1
+            self.history_key = None
+            old.removeAllShaders()
+            old.deleteLater()
+            self.update()
+        except Exception:
+            candidate.removeAllShaders()
+            candidate.deleteLater()
+            raise
+        finally:
+            self.doneCurrent()
 
     # --------------------------------------------------------
     # RESIZE
@@ -1140,10 +1188,10 @@ class Controls(QWidget):
 
         self.state = state
         self.fractal = fractal
-        self.complex_iterations = state.iterations if state.formula < 8 else 100
-        self.geometry_iterations = state.iterations if state.formula >= 8 else 5
+        self.complex_iterations = state.iterations if not (8 <= state.formula <= 11) else 100
+        self.geometry_iterations = state.iterations if 8 <= state.formula <= 11 else 5
         self.triangle_ratio = state.geometry_ratio if state.formula == 8 else 2.0
-        self.square_ratio = state.geometry_ratio if state.formula >= 9 else 3.0
+        self.square_ratio = state.geometry_ratio if 9 <= state.formula <= 11 else 3.0
 
         layout = QVBoxLayout(self)
 
@@ -1169,10 +1217,14 @@ class Controls(QWidget):
             "Квадратичный (Mandelbrot / Julia)", "Кубический", "Четвёртая степень",
             "Burning Ship", "Tricorn", "Buffalo", "Perpendicular Ship", "Celtic",
             "Треугольник Серпинского", "Ковёр Серпинского", "Пыль Кантора", "Фрактал Виксека",
+            "Свой фрактал (узлы)",
         ])
         self.formula.setCurrentIndex(state.formula)
         self.formula.currentIndexChanged.connect(self.change_formula)
         form.addRow("Фрактал:", self.formula)
+        self.edit_graph_button = QPushButton("Редактировать граф узлов…")
+        self.edit_graph_button.clicked.connect(self.edit_graph)
+        form.addRow("", self.edit_graph_button)
         geometry_help = QLabel("Для геометрических фракталов: глубина, коэффициент и поворот. Остальные настройки относятся к комплексным формулам.")
         geometry_help.setWordWrap(True)
         form.addRow("", geometry_help)
@@ -1525,16 +1577,22 @@ class Controls(QWidget):
 
     def change_formula(self, value):
         previous = self.state.formula
-        if previous < 8:
+        if not (8 <= previous <= 11):
             self.complex_iterations = self.state.iterations
         else:
             self.geometry_iterations = self.state.iterations
         self.state.formula = value
         self.update_formula_controls()
         self.fractal.update()
+        if value == 12:
+            self.edit_graph()
+
+    def edit_graph(self):
+        dialog = GraphEditor(self.fractal.custom_graph, self, self.fractal.apply_custom_graph)
+        dialog.exec()
 
     def update_formula_controls(self):
-        geometric = self.state.formula >= 8
+        geometric = 8 <= self.state.formula <= 11
         self.iterations.blockSignals(True)
         self.iterations.setRange(0, 16) if geometric else self.iterations.setRange(5, 2000)
         self.iterations.setValue(self.geometry_iterations if geometric else self.complex_iterations)
@@ -1546,6 +1604,7 @@ class Controls(QWidget):
         self.geometry_ratio.blockSignals(False)
         if geometric:
             self.state.geometry_ratio = self.geometry_ratio.value()
+        self.edit_graph_button.setEnabled(self.state.formula == 12)
         self.geometry_ratio.setEnabled(geometric)
         self.geometry_rotation.setEnabled(geometric)
         for widget in [self.plane, *self.fixed_spins, self.normalization,
