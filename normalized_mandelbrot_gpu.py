@@ -4,6 +4,7 @@ import time
 import math
 import traceback
 import logging
+import copy
 
 from dataclasses import dataclass
 
@@ -632,11 +633,12 @@ class DebugPanel(QWidget):
 
 class MandelbrotWidget(QOpenGLWidget):
 
-    def __init__(self, state, debug_panel):
+    def __init__(self, state, debug_panel, is_preview=False):
         super().__init__()
 
         self.state = state
         self.debug_panel = debug_panel
+        self.is_preview = is_preview
         self.custom_graph = make_preset('mandelbrot')
 
         self.program = None
@@ -700,12 +702,13 @@ class MandelbrotWidget(QOpenGLWidget):
             self.frame_counter = 0
             self.last_fps_time = now
 
-            try:
-                self.window().setWindowTitle(
-                    f"NetBrot | {self.fps:.0f} FPS | выборок: {self.sample_count}/{1 if self.state.animate else self.state.samples}"
-                )
-            except Exception:
-                pass
+            if not self.is_preview:
+                try:
+                    self.window().setWindowTitle(
+                        f"NetBrot | {self.fps:.0f} FPS | выборок: {self.sample_count}/{1 if self.state.animate else self.state.samples}"
+                    )
+                except Exception:
+                    pass
 
         if self.state.animate or self.sample_count < self.state.samples:
             self.update()
@@ -1188,6 +1191,7 @@ class Controls(QWidget):
 
         self.state = state
         self.fractal = fractal
+        self.random_candidates = []
         self.complex_iterations = state.iterations if not (8 <= state.formula <= 11) else 100
         self.geometry_iterations = state.iterations if 8 <= state.formula <= 11 else 5
         self.triangle_ratio = state.geometry_ratio if state.formula == 8 else 2.0
@@ -1587,9 +1591,22 @@ class Controls(QWidget):
         if value == 12:
             self.edit_graph()
 
+    def create_graph_preview(self):
+        state = copy.deepcopy(self.state)
+        state.formula = 12
+        state.samples = min(state.samples, 8)
+        state.animate = False
+        preview = MandelbrotWidget(state, self.fractal.debug_panel, is_preview=True)
+        preview.setMinimumSize(280, 190)
+        preview.setMaximumHeight(260)
+        return preview
+
     def edit_graph(self):
-        dialog = GraphEditor(self.fractal.custom_graph, self, self.fractal.apply_custom_graph)
+        dialog = GraphEditor(self.fractal.custom_graph, self, self.fractal.apply_custom_graph,
+                             self.create_graph_preview, self.random_candidates)
         dialog.exec()
+        self.random_candidates = copy.deepcopy(dialog.candidates)
+        dialog.deleteLater()
 
     def update_formula_controls(self):
         geometric = 8 <= self.state.formula <= 11
