@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from node_graph import compile_glsl, make_preset
 from graph_editor import GraphEditor
 from timeline_ui import TimelinePanel
+from deep_precision import fp64_shader, split_float
 
 from PySide6.QtCore import Qt, QTimer, QPoint
 from PySide6.QtGui import QSurfaceFormat, QColor
@@ -556,6 +557,7 @@ class FractalState:
     color_high: tuple = (0.92, 0.68, 0.36)
     threshold: float = 0.5
     custom_revision: int = 0
+    high_precision: bool = False
 
 
 # ============================================================
@@ -778,7 +780,7 @@ class MandelbrotWidget(QOpenGLWidget):
 
             log("Компиляция fragment shader...")
             fragment_ok = self.program.addShaderFromSourceCode(
-                QOpenGLShader.Fragment, self.custom_shader_source(self.custom_graph)
+                QOpenGLShader.Fragment, self.custom_shader_source(self.custom_graph, self.state.high_precision)
             )
 
             if not fragment_ok:
@@ -848,8 +850,9 @@ class MandelbrotWidget(QOpenGLWidget):
             self.debug_panel.set_status("ОШИБКА initializeGL")
 
     @staticmethod
-    def custom_shader_source(graph):
-        return FRAGMENT_SHADER.replace('// CUSTOM_GRAPH_BODY', compile_glsl(graph))
+    def custom_shader_source(graph, high_precision=False):
+        source = FRAGMENT_SHADER.replace('// CUSTOM_GRAPH_BODY', compile_glsl(graph))
+        return fp64_shader(source) if high_precision else source
 
     def refresh_uniform_locations(self):
         self.loc_resolution = self.program.uniformLocation("u_resolution")
@@ -872,9 +875,10 @@ class MandelbrotWidget(QOpenGLWidget):
         self.loc_geometry_ratio = self.program.uniformLocation("u_geometry_ratio")
         self.loc_geometry_rotation = self.program.uniformLocation("u_geometry_rotation")
 
-    def apply_custom_graph(self, graph):
+    def apply_custom_graph(self, graph, high_precision=None):
         # Compile and link a replacement before discarding the working program.
-        source = self.custom_shader_source(graph)
+        requested = self.state.high_precision if high_precision is None else high_precision
+        source = self.custom_shader_source(graph, requested)
         if not self.opengl_ready or not self.context():
             raise RuntimeError('OpenGL ещё не готов. Повторите после запуска рендерера.')
         self.makeCurrent()
@@ -890,6 +894,7 @@ class MandelbrotWidget(QOpenGLWidget):
             self.program = candidate
             self.refresh_uniform_locations()
             self.custom_graph = graph
+            self.state.high_precision = requested
             self.state.custom_revision += 1
             self.history_key = None
             old.removeAllShaders()
@@ -999,6 +1004,11 @@ class MandelbrotWidget(QOpenGLWidget):
                 float(self.state.center_y),
             )
 
+            if self.state.high_precision:
+                functions.glUniform2f(self.program.uniformLocation('u_center_low'),
+                    split_float(self.state.center_x)[1], split_float(self.state.center_y)[1])
+                functions.glUniform2f(self.program.uniformLocation('u_fixed_c_low'),
+                    split_float(self.state.fixed_c_x)[1], split_float(self.state.fixed_c_y)[1])
             functions.glUniform1f(self.loc_scale, float(scale))
 
             functions.glUniform1i(
@@ -1316,6 +1326,14 @@ class Controls(QWidget):
         self.zoom_spin.valueChanged.connect(self.change_zoom_spin)
 
         form.addRow("Zoom (точно):", self.zoom_spin)
+        self.high_precision = QCheckBox('FP64: глубокий зум (медленнее)')
+        self.high_precision.setChecked(state.high_precision)
+        self.high_precision.setToolTip('GPU FP64: комплексные формулы, плоскости c/Julia, рациональная нормализация или без неё. Другие режимы остаются FP32.')
+        self.high_precision.toggled.connect(self.change_precision)
+        form.addRow('', self.high_precision)
+        self.precision_info = QLabel('')
+        self.precision_info.setWordWrap(True)
+        form.addRow('', self.precision_info)
 
         # Normalization
 
@@ -1443,7 +1461,7 @@ class Controls(QWidget):
 
         self.center_x = QDoubleSpinBox()
         self.center_x.setRange(-1.0e9, 1.0e9)
-        self.center_x.setDecimals(8)
+        self.center_x.setDecimals(15)
         self.center_x.setSingleStep(0.01)
         self.center_x.setValue(self.state.center_x)
         self.center_x.valueChanged.connect(self.change_center_x)
@@ -1452,7 +1470,7 @@ class Controls(QWidget):
 
         self.center_y = QDoubleSpinBox()
         self.center_y.setRange(-1.0e9, 1.0e9)
-        self.center_y.setDecimals(8)
+        self.center_y.setDecimals(15)
         self.center_y.setSingleStep(0.01)
         self.center_y.setValue(self.state.center_y)
         self.center_y.valueChanged.connect(self.change_center_y)
@@ -1523,6 +1541,7 @@ class Controls(QWidget):
         self.sync_timer.timeout.connect(self.sync_from_state)
         self.sync_timer.start(200)
         self.update_formula_controls()
+        self.update_precision_info()
 
     # ----------------------------------------------------
     # ZOOM <-> SLIDER
@@ -1591,6 +1610,7 @@ class Controls(QWidget):
 
     def set_parameter(self, name, value):
         setattr(self.state, name, value)
+        self.update_precision_info()
         self.fractal.update()
 
     def change_formula(self, value, open_editor=True):
@@ -1600,6 +1620,7 @@ class Controls(QWidget):
         else:
             self.geometry_iterations = self.state.iterations
         self.state.formula = value
+        self.update_precision_info()
         self.update_formula_controls()
         self.fractal.update()
         if value == 12 and open_editor:
@@ -1680,6 +1701,25 @@ class Controls(QWidget):
             self.square_ratio = value
         self.set_parameter("geometry_ratio", value)
 
+    def update_precision_info(self):
+        if not self.state.high_precision:
+            self.precision_info.setText('Точность: FP32')
+        elif (self.state.formula < 8 and self.state.plane in (0, 1) and
+              self.state.normalization in (0, 5) and self.state.initial != 2):
+            self.precision_info.setText('Точность: FP64 (комплексные орбиты)')
+        else:
+            self.precision_info.setText('В этом режиме используется FP32: FP64 доступна для формул 0–7, плоскостей c/Julia, рациональной нормализации или без неё, z₀ не случайное.')
+
+    def change_precision(self, enabled):
+        try:
+            self.fractal.apply_custom_graph(self.fractal.custom_graph, high_precision=bool(enabled))
+        except Exception as exc:
+            self.high_precision.blockSignals(True)
+            self.high_precision.setChecked(self.state.high_precision)
+            self.high_precision.blockSignals(False)
+            QMessageBox.warning(self, 'FP64 недоступна', 'GPU или драйвер не поддерживает этот режим, либо рендерер ещё не готов.\n' + str(exc))
+        self.update_precision_info()
+
     def change_iterations(self, value):
         self.state.iterations = int(value)
         self.iteration_value.setText(str(value))
@@ -1706,6 +1746,7 @@ class Controls(QWidget):
 
     def change_normalization(self, value):
         self.state.normalization = int(value)
+        self.update_precision_info()
         self.fractal.update()
 
     def change_strength_slider(self, value):
@@ -1736,6 +1777,7 @@ class Controls(QWidget):
 
     def change_initial(self, value):
         self.state.initial = int(value)
+        self.update_precision_info()
         self.fractal.update()
 
     def change_color_mode(self, value):
@@ -1807,6 +1849,7 @@ class Controls(QWidget):
             widget.blockSignals(True); getattr(widget, setter)(value); widget.blockSignals(False)
         for name, button in self.color_buttons.items(): self.update_color_button(button, getattr(self.state, name))
         self.edit_graph_button.setEnabled(self.state.formula == 12)
+        self.update_precision_info()
         self.geometry_ratio.setEnabled(geometric); self.geometry_rotation.setEnabled(geometric)
         for widget in [self.plane, *self.fixed_spins, self.normalization, self.strength_slider,
                        self.strength_spin, self.allow_reflection, self.initial, self.color_mode, self.presets_box]:
