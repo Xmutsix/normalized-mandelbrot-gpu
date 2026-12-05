@@ -71,6 +71,22 @@ class ControlsTest(unittest.TestCase):
         self.assertIn('abs(n0)', compile_glsl(dialog.graph))
         dialog.close()
 
+    def test_randomizer_list_and_load_without_gpu(self):
+        from graph_editor import GraphEditor
+        from graph_randomizer import generate_candidates
+        graphs, attempts, _ = generate_candidates(3, 1)
+        dialog = GraphEditor(make_preset('mandelbrot'))
+        original = dialog.graph
+        dialog.receive_candidates(graphs, attempts, False, '')
+        self.assertEqual(dialog.candidate_list.count(), 3)
+        self.assertEqual(dialog.graph, original)  # Preview does not replace the draft.
+        dialog.move_candidate(1)
+        self.assertEqual(dialog.candidate_list.currentRow(), 1)
+        dialog.load_candidate()
+        self.assertEqual(dialog.graph, graphs[1])
+        self.assertIsNot(dialog.graph, graphs[1])
+        dialog.close()
+
     def test_new_controls_update_state(self):
         state = app.FractalState()
         controls = app.Controls(state, QWidget())
@@ -137,6 +153,14 @@ class ShaderTest(unittest.TestCase):
         texture.release()
         history.release()
         return data
+
+    def test_random_graphs_compile_on_gpu(self):
+        from graph_randomizer import generate_candidates
+        graphs, _, _ = generate_candidates(5, 123)
+        for graph in graphs:
+            source = SHADERS["FRAGMENT_SHADER"].replace('// CUSTOM_GRAPH_BODY', compile_glsl(graph))
+            program = self.ctx.program(vertex_shader=SHADERS["VERTEX_SHADER"], fragment_shader=source)
+            program.release()
 
     def test_custom_mandelbrot_matches_builtin(self):
         self.assertEqual(self.render(u_formula=0), self.render(u_formula=12))
