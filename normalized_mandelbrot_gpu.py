@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from node_graph import compile_glsl, make_preset
 from graph_editor import GraphEditor
+from timeline_ui import TimelinePanel
 
 from PySide6.QtCore import Qt, QTimer, QPoint
 from PySide6.QtGui import QSurfaceFormat, QColor
@@ -648,6 +649,10 @@ class MandelbrotWidget(QOpenGLWidget):
         self.history_size = None
         self.sample_count = 0
         self.history_key = None
+        self.export_size = None
+        self.export_in_progress = False
+        self.export_framebuffer = None
+        self.export_samples = 1
         self.opengl_ready = False
         self.failed = False
 
@@ -710,7 +715,7 @@ class MandelbrotWidget(QOpenGLWidget):
                 except Exception:
                     pass
 
-        if self.state.animate or self.sample_count < self.state.samples:
+        if not self.export_in_progress and (self.state.animate or self.sample_count < self.state.samples):
             self.update()
 
     # --------------------------------------------------------
@@ -935,6 +940,8 @@ class MandelbrotWidget(QOpenGLWidget):
 
     def paintGL(self):
         self.frame_counter += 1
+        if self.export_in_progress and self.export_size is None:
+            return
         if not self.opengl_ready:
             return
 
@@ -951,16 +958,19 @@ class MandelbrotWidget(QOpenGLWidget):
 
             dpr = self.devicePixelRatioF()
 
-            width = max(1, int(self.width() * dpr))
-            height = max(1, int(self.height() * dpr))
+            if self.export_size is not None:
+                width, height = self.export_size
+            else:
+                width = max(1, int(self.width() * dpr))
+                height = max(1, int(self.height() * dpr))
 
             functions.glViewport(0, 0, width, height)
             self.ensure_history(width, height)
             key = (width, height, tuple(vars(self.state).items()))
-            if key != self.history_key or self.state.animate:
+            if key != self.history_key or (self.state.animate and self.export_size is None):
                 self.sample_count = 0
                 self.history_key = key
-            target = 1 if self.state.animate else max(1, self.state.samples)
+            target = self.export_samples if self.export_size is not None else (1 if self.state.animate else max(1, self.state.samples))
             if self.sample_count >= target:
                 self.display_history(functions)
                 return
@@ -1066,7 +1076,8 @@ class MandelbrotWidget(QOpenGLWidget):
 
     def display_history(self, functions):
         # QOpenGLWidget renders into its own FBO, not framebuffer zero.
-        functions.glBindFramebuffer(0x8D40, self.defaultFramebufferObject())
+        destination = self.export_framebuffer.handle() if self.export_framebuffer is not None else self.defaultFramebufferObject()
+        functions.glBindFramebuffer(0x8D40, destination)
         if not self.display_program.bind():
             raise RuntimeError(self.display_program.log())
         self.vao.bind()
@@ -1414,11 +1425,13 @@ class Controls(QWidget):
         self.palette.setCurrentIndex(state.palette)
         self.palette.currentIndexChanged.connect(lambda value: self.set_parameter("palette", value))
         form.addRow("Палитра:", self.palette)
+        self.color_buttons = {}
         for label, name in [("Тёмный цвет:", "color_low"), ("Светлый цвет:", "color_high")]:
             button = QPushButton()
             self.update_color_button(button, getattr(state, name))
             button.clicked.connect(lambda checked=False, key=name, btn=button: self.choose_color(key, btn))
             form.addRow(label, button)
+            self.color_buttons[name] = button
         self.threshold = QDoubleSpinBox()
         self.threshold.setRange(0.0, 1.0)
         self.threshold.setSingleStep(0.05)
@@ -1755,6 +1768,51 @@ class Controls(QWidget):
         self.fractal.reset_camera()
         self.sync_from_state()
 
+    def sync_animation_state(self):
+        """Update controls without triggering editing signals or opening dialogs."""
+        geometric = 8 <= self.state.formula <= 11
+        if geometric:
+            self.geometry_iterations = self.state.iterations
+            if self.state.formula == 8: self.triangle_ratio = self.state.geometry_ratio
+            else: self.square_ratio = self.state.geometry_ratio
+        else:
+            self.complex_iterations = self.state.iterations
+        self.iterations.blockSignals(True)
+        self.iterations.setRange(0, 16) if geometric else self.iterations.setRange(0, 2000)
+        self.iterations.setValue(self.state.iterations)
+        self.iterations.blockSignals(False)
+        self.iteration_value.setText(str(self.state.iterations))
+        widgets = [
+            (self.formula, self.state.formula, 'setCurrentIndex'),
+            (self.plane, self.state.plane, 'setCurrentIndex'),
+            (self.normalization, self.state.normalization, 'setCurrentIndex'),
+            (self.initial, self.state.initial, 'setCurrentIndex'),
+            (self.color_mode, self.state.color_mode, 'setCurrentIndex'),
+            (self.palette, self.state.palette, 'setCurrentIndex'),
+            (self.samples, self.samples.findData(self.state.samples), 'setCurrentIndex'),
+            (self.animate, self.state.animate, 'setChecked'),
+            (self.allow_reflection, self.state.allow_reflection, 'setChecked'),
+            (self.strength_spin, self.state.strength, 'setValue'),
+            (self.strength_slider, self._strength_to_slider(self.state.strength), 'setValue'),
+            (self.geometry_rotation, self.state.geometry_rotation, 'setValue'),
+            (self.threshold, self.state.threshold, 'setValue'),
+        ]
+        for spin, name in zip(self.fixed_spins, ('fixed_c_x', 'fixed_c_y', 'fixed_z_x', 'fixed_z_y')):
+            widgets.append((spin, getattr(self.state, name), 'setValue'))
+        self.geometry_ratio.blockSignals(True)
+        self.geometry_ratio.setRange(2.0 if self.state.formula == 8 else 3.0, 5.0)
+        self.geometry_ratio.setValue(self.state.geometry_ratio)
+        self.geometry_ratio.blockSignals(False)
+        for widget, value, setter in widgets:
+            widget.blockSignals(True); getattr(widget, setter)(value); widget.blockSignals(False)
+        for name, button in self.color_buttons.items(): self.update_color_button(button, getattr(self.state, name))
+        self.edit_graph_button.setEnabled(self.state.formula == 12)
+        self.geometry_ratio.setEnabled(geometric); self.geometry_rotation.setEnabled(geometric)
+        for widget in [self.plane, *self.fixed_spins, self.normalization, self.strength_slider,
+                       self.strength_spin, self.allow_reflection, self.initial, self.color_mode, self.presets_box]:
+            widget.setEnabled(not geometric)
+        self.sync_from_state()
+
     def sync_from_state(self):
         self.center_x.blockSignals(True)
         self.center_x.setValue(self.state.center_x)
@@ -1811,12 +1869,35 @@ class MainWindow(QMainWindow):
 
         root = QSplitter(Qt.Vertical)
         root.addWidget(top)
+        self.timeline_panel = TimelinePanel(self.state, self.apply_timeline_values, self.export_animation)
+        root.addWidget(self.timeline_panel)
         root.addWidget(self.debug)
-        root.setSizes([680, 220])
+        root.setSizes([650, 150, 100])
 
         self.setCentralWidget(root)
 
+    def apply_timeline_values(self, values):
+        for name, value in values.items():
+            if hasattr(self.state, name): setattr(self.state, name, value)
+        self.controls.sync_animation_state()
+        if hasattr(self, 'timeline_panel'):
+            self.fractal.elapsed = self.timeline_panel.current
+        self.fractal.update()
+
+    def export_animation(self, timeline):
+        from animation_export import ExportDialog, AnimationExport
+        dialog = ExportDialog(timeline.duration, self)
+        if not dialog.exec(): return
+        if not self.fractal.opengl_ready or self.fractal.failed:
+            QMessageBox.warning(self, 'Экспорт', 'Рендерер OpenGL ещё не готов или завершился с ошибкой.')
+            return
+        self.export_job = AnimationExport(self.fractal, timeline, dialog.options(), self)
+        self.export_job.start()
+
     def closeEvent(self, event):
+        if hasattr(self, 'timeline_panel'): self.timeline_panel.stop()
+        if getattr(self, 'export_job', None) is not None and self.export_job.active:
+            self.export_job.cancel()
         # Stop an active generator before Qt destroys its editor/QThread parent.
         if self.controls.graph_editor is not None:
             self.controls.graph_editor.reject()

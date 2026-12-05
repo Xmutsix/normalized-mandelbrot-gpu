@@ -1,0 +1,84 @@
+"""Qt lifecycle and export orchestration tests; no GPU required."""
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+try:
+    from PySide6.QtWidgets import QApplication, QWidget
+    from timeline_ui import TimelinePanel
+    import animation_export
+except ImportError:
+    QApplication = None
+
+from animation import Timeline
+
+
+@unittest.skipIf(QApplication is None, 'PySide6 or its system libraries unavailable')
+class TimelineUiTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qt = QApplication.instance() or QApplication([])
+
+    def test_camera_key_seek_and_playback(self):
+        state = SimpleNamespace(center_x=0., center_y=0., zoom=1.)
+        def apply(values):
+            for name, value in values.items(): setattr(state, name, value)
+        panel = TimelinePanel(state, apply, lambda _: None)
+        panel.add_key()
+        panel.slider.setValue(5000)
+        state.center_x = 10.; state.zoom = 100.
+        panel.add_key()
+        panel.slider.setValue(2500)
+        self.assertAlmostEqual(state.center_x, 5.)
+        self.assertAlmostEqual(state.zoom, 10.)
+        panel.jump_key(1)
+        self.assertEqual(panel.current, 5.)
+        panel.toggle_play(); self.assertTrue(panel.timer.isActive())
+        panel.stop(); self.assertFalse(panel.timer.isActive())
+        panel.close()
+
+    def test_export_uses_frame_times_samples_and_restores_state(self):
+        class Renderer:
+            def __init__(self):
+                self.state = SimpleNamespace(center_x=0.)
+                self.elapsed = 17.; self.failed = False
+                self.history_key = None; self.records = []
+            def makeCurrent(self): pass
+            def doneCurrent(self): pass
+            def update(self): pass
+            def paintGL(self): self.records.append((self.elapsed, self.state.center_x))
+        class Image:
+            def isNull(self): return False
+            def save(self, path, fmt):
+                with open(path, 'wb') as f: f.write(b'fake image')
+                return True
+        class Target:
+            def __init__(self, width, height): self.width, self.height = width, height
+            def isValid(self): return True
+            def toImage(self): return Image()
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Timeline(.1)
+            timeline.set_key('center_x', 0., 0.); timeline.set_key('center_x', .1, 10.)
+            renderer = Renderer(); original = renderer.state
+            options = dict(video=False, output=directory, width=64, height=64, fps=20, samples=2)
+            pending = []
+            parent = QWidget()
+            with patch.object(animation_export, 'QOpenGLFramebufferObject', Target), \
+                 patch.object(animation_export.QTimer, 'singleShot', side_effect=lambda _, cb: pending.append(cb)), \
+                 patch.object(animation_export.QMessageBox, 'information'), \
+                 patch.object(animation_export.QMessageBox, 'warning') as warning:
+                job = animation_export.AnimationExport(renderer, timeline, options, parent)
+                job.start()
+                while pending: pending.pop(0)()
+                warning.assert_not_called()
+            self.assertEqual(renderer.records, [(0., 0.), (0., 0.), (.05, 5.), (.05, 5.)])
+            self.assertIs(renderer.state, original)
+            self.assertEqual(renderer.elapsed, 17.)
+            self.assertFalse(renderer.export_in_progress)
+            self.assertEqual(sorted(os.listdir(directory)), ['000000.png', '000001.png'])
+            parent.close()
+
+if __name__ == '__main__': unittest.main()
