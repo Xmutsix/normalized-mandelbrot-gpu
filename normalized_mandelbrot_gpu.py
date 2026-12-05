@@ -1192,6 +1192,7 @@ class Controls(QWidget):
         self.state = state
         self.fractal = fractal
         self.random_candidates = []
+        self.graph_editor = None
         self.complex_iterations = state.iterations if not (8 <= state.formula <= 11) else 100
         self.geometry_iterations = state.iterations if 8 <= state.formula <= 11 else 5
         self.triangle_ratio = state.geometry_ratio if state.formula == 8 else 2.0
@@ -1579,7 +1580,7 @@ class Controls(QWidget):
         setattr(self.state, name, value)
         self.fractal.update()
 
-    def change_formula(self, value):
+    def change_formula(self, value, open_editor=True):
         previous = self.state.formula
         if not (8 <= previous <= 11):
             self.complex_iterations = self.state.iterations
@@ -1588,7 +1589,7 @@ class Controls(QWidget):
         self.state.formula = value
         self.update_formula_controls()
         self.fractal.update()
-        if value == 12:
+        if value == 12 and open_editor:
             self.edit_graph()
 
     def create_graph_preview(self):
@@ -1601,12 +1602,42 @@ class Controls(QWidget):
         preview.setMaximumHeight(260)
         return preview
 
+    def apply_graph_from_editor(self, graph):
+        # Compilation can fail; switch the selected fractal only after success.
+        self.fractal.apply_custom_graph(graph)
+        if self.state.formula != 12:
+            self.formula.blockSignals(True)
+            self.formula.setCurrentIndex(12)
+            self.formula.blockSignals(False)
+            self.change_formula(12, open_editor=False)
+
     def edit_graph(self):
-        dialog = GraphEditor(self.fractal.custom_graph, self, self.fractal.apply_custom_graph,
+        if self.graph_editor is not None:
+            if self.graph_editor.isMinimized():
+                self.graph_editor.showNormal()
+            else:
+                self.graph_editor.show()
+            self.graph_editor.raise_()
+            self.graph_editor.activateWindow()
+            return
+        dialog = GraphEditor(self.fractal.custom_graph, self, self.apply_graph_from_editor,
                              self.create_graph_preview, self.random_candidates)
-        dialog.exec()
+        self.graph_editor = dialog
+        dialog.setWindowModality(Qt.NonModal)
+        dialog.finished.connect(self.graph_editor_finished)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        log("Редактор узлов открыт (немодальное окно).")
+
+    def graph_editor_finished(self, result):
+        dialog = self.graph_editor
+        if dialog is None:
+            return
         self.random_candidates = copy.deepcopy(dialog.candidates)
+        self.graph_editor = None
         dialog.deleteLater()
+        log("Редактор узлов закрыт; список кандидатов сохранён в сеансе.")
 
     def update_formula_controls(self):
         geometric = 8 <= self.state.formula <= 11
@@ -1784,6 +1815,12 @@ class MainWindow(QMainWindow):
         root.setSizes([680, 220])
 
         self.setCentralWidget(root)
+
+    def closeEvent(self, event):
+        # Stop an active generator before Qt destroys its editor/QThread parent.
+        if self.controls.graph_editor is not None:
+            self.controls.graph_editor.reject()
+        super().closeEvent(event)
 
 
 # ============================================================

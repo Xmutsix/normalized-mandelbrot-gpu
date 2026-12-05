@@ -51,6 +51,14 @@ class SourceTest(unittest.TestCase):
     def test_python_compiles(self):
         compile(TREE, str(SOURCE), "exec")
 
+    def test_editor_does_not_use_nested_modal_exec(self):
+        controls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == 'Controls')
+        editor = next(n for n in controls.body if isinstance(n, ast.FunctionDef) and n.name == 'edit_graph')
+        calls = [n.func.attr for n in ast.walk(editor) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+        self.assertNotIn('exec', calls)
+        self.assertIn('show', calls)
+        self.assertIn('setWindowModality', calls)
+
 
 @unittest.skipIf(app is None, "PySide6 or its system libraries unavailable")
 class ControlsTest(unittest.TestCase):
@@ -86,6 +94,52 @@ class ControlsTest(unittest.TestCase):
         self.assertEqual(dialog.graph, graphs[1])
         self.assertIsNot(dialog.graph, graphs[1])
         dialog.close()
+
+    def test_modeless_editor_lifecycle_and_apply(self):
+        from PySide6.QtCore import Qt
+        from graph_randomizer import generate_candidates
+        class FakeFractal(QWidget):
+            def __init__(self):
+                super().__init__()
+                self.custom_graph = make_preset('mandelbrot')
+                self.applied = []
+            def apply_custom_graph(self, graph):
+                self.custom_graph = graph
+                self.applied.append(graph)
+        class FakePreview(QWidget):
+            def __init__(self):
+                super().__init__()
+                self.failed = True
+        state = app.FractalState()
+        fractal = FakeFractal()
+        controls = app.Controls(state, fractal)
+        controls.create_graph_preview = FakePreview
+        controls.show()
+        controls.formula.setCurrentIndex(12)
+        dialog = controls.graph_editor
+        self.assertIsNotNone(dialog)
+        self.assertFalse(dialog.isModal())
+        self.assertEqual(dialog.windowModality(), Qt.NonModal)
+        self.assertIsNone(self.qt.activeModalWidget())
+        controls.edit_graph()
+        self.assertIs(controls.graph_editor, dialog)
+        graphs, attempts, _ = generate_candidates(2, 1)
+        dialog.receive_candidates(graphs, attempts, False, '')
+        dialog.load_candidate()
+        controls.formula.setCurrentIndex(3)  # Main window remains usable.
+        dialog.apply_graph()
+        self.assertEqual(state.formula, 12)
+        self.assertEqual(fractal.applied[-1], graphs[0])
+        self.assertIsNone(controls.graph_editor)
+        self.assertEqual(controls.random_candidates, graphs)
+        controls.edit_graph()
+        self.assertEqual(controls.graph_editor.candidates, graphs)
+        controls.graph_editor.generate_random()
+        worker = controls.graph_editor.worker
+        controls.graph_editor.reject()
+        self.assertFalse(worker.isRunning())
+        self.assertIsNone(controls.graph_editor)
+        controls.close()
 
     def test_new_controls_update_state(self):
         state = app.FractalState()
