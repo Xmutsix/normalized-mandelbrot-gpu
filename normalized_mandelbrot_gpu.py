@@ -484,13 +484,34 @@ DISPLAY_SHADER = """
 out vec4 fragColor;
 uniform sampler2D u_image;
 uniform bool u_binary;
+uniform bool u_hdr;
+uniform float u_hdr_peak;
+
+// ST 2084 (PQ): linear RGB is converted to absolute luminance in nits.
+vec3 pqEncode(vec3 luminance) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    vec3 p = pow(clamp(luminance / 10000.0, 0.0, 1.0), vec3(m1));
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), vec3(m2));
+}
+
 void main()
 {
     vec3 linearColor = clamp(texelFetch(u_image, ivec2(gl_FragCoord.xy), 0).rgb, 0.0, 1.0);
     if (u_binary) {
-        // Threshold after accumulation: the final output really is only black or white.
         float b = linearColor.r >= 0.5 ? 1.0 : 0.0;
-        fragColor = vec4(vec3(b), 1.0);
+        linearColor = vec3(b);
+    }
+    if (u_hdr) {
+        // Linear sRGB/Rec.709 primaries -> linear Rec.2020 (D65).
+        vec3 bt2020 = vec3(
+            dot(linearColor, vec3(0.627404, 0.329283, 0.043313)),
+            dot(linearColor, vec3(0.069097, 0.919540, 0.011362)),
+            dot(linearColor, vec3(0.016391, 0.088013, 0.895595)));
+        fragColor = vec4(pqEncode(max(bt2020, 0.0) * u_hdr_peak), 1.0);
     } else {
         vec3 srgb = mix(12.92 * linearColor,
                         1.055 * pow(linearColor, vec3(1.0 / 2.4)) - 0.055,
@@ -655,6 +676,8 @@ class MandelbrotWidget(QOpenGLWidget):
         self.export_in_progress = False
         self.export_framebuffer = None
         self.export_samples = 1
+        self.export_hdr = False
+        self.export_hdr_peak = 1000.0
         self.opengl_ready = False
         self.failed = False
 
@@ -875,6 +898,23 @@ class MandelbrotWidget(QOpenGLWidget):
         self.loc_geometry_ratio = self.program.uniformLocation("u_geometry_ratio")
         self.loc_geometry_rotation = self.program.uniformLocation("u_geometry_rotation")
 
+    def build_fractal_program(self, graph, high_precision):
+        """Compile a replacement while the caller has made this context current."""
+        source = self.custom_shader_source(graph, high_precision)
+        candidate = QOpenGLShaderProgram(self)
+        try:
+            if not candidate.addShaderFromSourceCode(QOpenGLShader.Vertex, VERTEX_SHADER):
+                raise RuntimeError(candidate.log())
+            if not candidate.addShaderFromSourceCode(QOpenGLShader.Fragment, source):
+                raise RuntimeError(candidate.log())
+            if not candidate.link():
+                raise RuntimeError(candidate.log())
+            return candidate
+        except Exception:
+            candidate.removeAllShaders()
+            candidate.deleteLater()
+            raise
+
     def apply_custom_graph(self, graph, high_precision=None):
         # Compile and link a replacement before discarding the working program.
         requested = self.state.high_precision if high_precision is None else high_precision
@@ -1088,6 +1128,8 @@ class MandelbrotWidget(QOpenGLWidget):
         # QOpenGLWidget renders into its own FBO, not framebuffer zero.
         destination = self.export_framebuffer.handle() if self.export_framebuffer is not None else self.defaultFramebufferObject()
         functions.glBindFramebuffer(0x8D40, destination)
+        # The display shader performs explicit sRGB/PQ encoding itself.
+        functions.glDisable(0x8DB9)  # GL_FRAMEBUFFER_SRGB
         if not self.display_program.bind():
             raise RuntimeError(self.display_program.log())
         self.vao.bind()
@@ -1095,6 +1137,8 @@ class MandelbrotWidget(QOpenGLWidget):
         functions.glBindTexture(0x0DE1, self.history[(self.sample_count - 1) % 2].texture())
         functions.glUniform1i(self.display_program.uniformLocation("u_image"), 0)
         functions.glUniform1i(self.display_program.uniformLocation("u_binary"), int(self.state.palette == 1))
+        functions.glUniform1i(self.display_program.uniformLocation("u_hdr"), int(self.export_hdr))
+        functions.glUniform1f(self.display_program.uniformLocation("u_hdr_peak"), self.export_hdr_peak)
         functions.glDrawArrays(0x0004, 0, 3)
         self.vao.release()
         self.display_program.release()
@@ -1929,12 +1973,21 @@ class MainWindow(QMainWindow):
 
     def export_animation(self, timeline):
         from animation_export import ExportDialog, AnimationExport
-        dialog = ExportDialog(timeline.duration, self)
+        dialog = ExportDialog(timeline.duration, self, self.state.high_precision)
         if not dialog.exec(): return
         if not self.fractal.opengl_ready or self.fractal.failed:
             QMessageBox.warning(self, 'Экспорт', 'Рендерер OpenGL ещё не готов или завершился с ошибкой.')
             return
-        self.export_job = AnimationExport(self.fractal, timeline, dialog.options(), self)
+        options = dialog.options()
+        if options['high_precision']:
+            from deep_precision import unsupported_times
+            unsupported = unsupported_times(timeline, vars(self.state))
+            if unsupported:
+                first = unsupported[0]
+                reply = QMessageBox.question(self, 'FP64 не для всех режимов',
+                    f'Начиная с {first:g} с некоторые ключи используют формулу, плоскость или нормализацию без FP64. Для них будет FP32. Продолжить?')
+                if reply != QMessageBox.Yes: return
+        self.export_job = AnimationExport(self.fractal, timeline, options, self)
         self.export_job.start()
 
     def closeEvent(self, event):

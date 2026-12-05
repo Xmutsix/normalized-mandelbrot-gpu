@@ -8,14 +8,14 @@ from animation import frame_count
 from video_encoding import ffmpeg_arguments
 
 from PySide6.QtCore import Qt, QTimer, QProcess
-from PySide6.QtOpenGL import QOpenGLFramebufferObject
+from PySide6.QtOpenGL import QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (QDialog, QFormLayout, QComboBox, QSpinBox, QDialogButtonBox,
-                               QFileDialog, QMessageBox, QProgressDialog, QLabel)
+                               QFileDialog, QMessageBox, QProgressDialog, QLabel, QCheckBox)
 
 
 class ExportDialog(QDialog):
-    def __init__(self, duration, parent=None):
+    def __init__(self, duration, parent=None, initial_precision=False):
         super().__init__(parent)
         self.duration = duration
         self.setWindowTitle('Экспорт анимации')
@@ -23,10 +23,22 @@ class ExportDialog(QDialog):
         self.mode = QComboBox(); self.mode.addItems(['Видео MP4 (FFmpeg)', 'Последовательность PNG'])
         form.addRow('Формат:', self.mode)
         self.encoder = QComboBox()
-        self.encoder.addItem('NVIDIA NVENC (GPU)', 'h264_nvenc')
-        self.encoder.addItem('x264 (CPU)', 'libx264')
-        self.mode.currentIndexChanged.connect(lambda index: self.encoder.setEnabled(index == 0))
+        self.encoder.addItem('NVIDIA NVENC (H.264 / HEVC)', 'h264_nvenc')
+        self.encoder.addItem('CPU (x264 / x265)', 'libx264')
+        self.mode.currentIndexChanged.connect(self.update_video_controls)
         form.addRow('Кодирование видео:', self.encoder)
+        self.bitrate = QSpinBox(); self.bitrate.setRange(1, 500); self.bitrate.setValue(50)
+        self.bitrate.setSuffix(' Мбит/с'); form.addRow('Целевой битрейт:', self.bitrate)
+        self.hdr = QCheckBox('HDR PQ / Rec.2020 (HEVC 10-бит)')
+        self.hdr.toggled.connect(self.update_hdr_controls)
+        form.addRow('', self.hdr)
+        self.hdr_peak = QSpinBox(); self.hdr_peak.setRange(100, 4000); self.hdr_peak.setValue(1000)
+        self.hdr_peak.setSuffix(' нит'); self.hdr_peak.setEnabled(False)
+        form.addRow('Пиковый белый HDR:', self.hdr_peak)
+        hdr_info = QLabel('HDR отображает текущую палитру с заданной яркостью; исходный диапазон фрактала ограничен 0–1. Проверьте результат на HDR-дисплее.')
+        hdr_info.setWordWrap(True); form.addRow('', hdr_info)
+        self.fp64 = QCheckBox('FP64 при экспорте (только поддерживаемые режимы)')
+        self.fp64.setChecked(initial_precision); form.addRow('', self.fp64)
         self.preset = QComboBox(); self.preset.addItems(['Full HD 1920×1080', '4K UHD 3840×2160', 'Свое разрешение'])
         self.preset.currentIndexChanged.connect(self.set_preset); form.addRow('Разрешение:', self.preset)
         self.width = QSpinBox(); self.width.setRange(16, 7680); self.width.setValue(1920); form.addRow('Ширина:', self.width)
@@ -40,6 +52,15 @@ class ExportDialog(QDialog):
         buttons.accepted.connect(self.validate_and_accept); buttons.rejected.connect(self.reject)
         form.addRow(buttons)
         self.output = None
+
+    def update_video_controls(self, index):
+        video = index == 0
+        self.encoder.setEnabled(video); self.bitrate.setEnabled(video)
+        self.hdr.setEnabled(video)
+        self.hdr_peak.setEnabled(video and self.hdr.isChecked())
+
+    def update_hdr_controls(self, checked):
+        self.hdr_peak.setEnabled(checked and self.mode.currentIndex() == 0)
 
     def set_preset(self, index):
         if index in (0, 1) and hasattr(self, 'width'):
@@ -71,7 +92,9 @@ class ExportDialog(QDialog):
     def options(self):
         return {'video': self.mode.currentIndex() == 0, 'output': self.output,
                 'width': self.width.value(), 'height': self.height.value(),
-                'fps': self.fps.value(), 'samples': self.samples.currentData(), 'encoder': self.encoder.currentData()}
+                'fps': self.fps.value(), 'samples': self.samples.currentData(), 'encoder': self.encoder.currentData(),
+                'bitrate_mbps': self.bitrate.value(), 'hdr': self.mode.currentIndex() == 0 and self.hdr.isChecked(),
+                'hdr_peak': self.hdr_peak.value(), 'high_precision': self.fp64.isChecked()}
 
 
 class AnimationExport:
@@ -81,7 +104,10 @@ class AnimationExport:
         self.original_state = renderer.state
         self.original_elapsed = renderer.elapsed
         self.original_failed = renderer.failed
+        self.original_program = getattr(renderer, 'program', None)
+        self.export_program = None
         self.baseline = copy.deepcopy(vars(renderer.state))
+        self.baseline['high_precision'] = options.get('high_precision', self.baseline.get('high_precision', False))
         self.frame_count = frame_count(timeline.duration, options['fps'])
         self.frame = 0
         self.active = False
@@ -106,9 +132,19 @@ class AnimationExport:
                     raise RuntimeError('В выбранной папке уже есть кадры с такими именами. Выберите пустую папку.')
             self.renderer.makeCurrent()
             try:
-                self.target = QOpenGLFramebufferObject(self.options['width'], self.options['height'])
+                if self.options.get('hdr', False):
+                    fmt = QOpenGLFramebufferObjectFormat()
+                    fmt.setInternalTextureFormat(0x805B)  # GL_RGBA16; toImage returns 16-bit RGBA64
+                    self.target = QOpenGLFramebufferObject(self.options['width'], self.options['height'], fmt)
+                else:
+                    self.target = QOpenGLFramebufferObject(self.options['width'], self.options['height'])
                 if not self.target.isValid():
                     raise RuntimeError('Не удалось создать выходной OpenGL-буфер. Проверьте доступную видеопамять и максимальное разрешение GPU.')
+                requested = self.baseline['high_precision']
+                if requested != getattr(self.original_state, 'high_precision', False):
+                    self.export_program = self.renderer.build_fractal_program(self.renderer.custom_graph, requested)
+                    self.renderer.program = self.export_program
+                    self.renderer.refresh_uniform_locations()
             finally: self.renderer.doneCurrent()
             self.progress = QProgressDialog('Рендеринг кадров…', 'Отмена', 0, self.frame_count, self.parent)
             self.progress.setWindowModality(Qt.WindowModal)
@@ -149,6 +185,8 @@ class AnimationExport:
             r.export_size = (self.options['width'], self.options['height'])
             r.export_framebuffer = self.target
             r.export_samples = self.options['samples']
+            r.export_hdr = self.options.get('hdr', False)
+            r.export_hdr_peak = float(self.options.get('hdr_peak', 1000))
             r.history_key = None
             r.makeCurrent()
             try:
@@ -159,9 +197,12 @@ class AnimationExport:
                 if image.isNull():
                     raise RuntimeError('Не удалось прочитать кадр из GPU.')
                 if self.options['video']:
-                    image = image.convertToFormat(QImage.Format_RGBA8888)
+                    hdr = self.options.get('hdr', False)
+                    if hdr and image.depth() != 64:
+                        raise RuntimeError('GPU/Qt не вернул 16-битный HDR-буфер; экспорт остановлен без создания ложного HDR.')
+                    image = image.convertToFormat(QImage.Format_RGBA64 if hdr else QImage.Format_RGBA8888)
                     data = bytes(image.bits())
-                    expected = self.options['width'] * self.options['height'] * 4
+                    expected = self.options['width'] * self.options['height'] * (8 if hdr else 4)
                     if len(data) != expected:
                         raise RuntimeError('Некорректный размер пиксельного буфера.')
                     if self.process.write(data) != expected:
@@ -172,7 +213,7 @@ class AnimationExport:
                 r.doneCurrent()
                 r.state = self.original_state
                 r.elapsed = self.original_elapsed
-                r.export_size = None; r.export_framebuffer = None; r.history_key = None
+                r.export_size = None; r.export_framebuffer = None; r.export_hdr = False; r.history_key = None
             self.frame += 1
             self.progress.setValue(self.frame)
             if not self.active: return  # cancellation can be delivered by setValue's event processing
@@ -199,7 +240,8 @@ class AnimationExport:
         self.video_temp = os.path.join(self.directory, 'result.mp4')
         encoder = self.options.get('encoder', 'h264_nvenc')
         args = ffmpeg_arguments(self.options['width'], self.options['height'],
-                                self.options['fps'], encoder, self.video_temp)
+                                self.options['fps'], encoder, self.video_temp,
+                                self.options.get('bitrate_mbps', 50), self.options.get('hdr', False))
         self.process.start(shutil.which('ffmpeg'), args)
         if not self.process.waitForStarted(3000):
             raise RuntimeError('Не удалось запустить FFmpeg: ' + self.process.errorString())
@@ -212,7 +254,7 @@ class AnimationExport:
         self.read_process_output()
         if self.cancelled: self.finish(); return
         if code != 0 or status != QProcess.NormalExit or self.frame != self.frame_count:
-            self.finish('FFmpeg не смог создать видео. Для NVENC необходимы совместимый FFmpeg и драйвер; можно выбрать x264:\n' + self.error_output[-2000:]); return
+            self.finish('FFmpeg не смог создать видео. Проверьте поддержку выбранного кодека в FFmpeg и драйвере (HDR: HEVC Main 10):\n' + self.error_output[-2000:]); return
         try:
             os.replace(self.video_temp, self.options['output'])
         except OSError as exc:
@@ -241,15 +283,21 @@ class AnimationExport:
             self.progress.canceled.disconnect(self.cancel)
             self.progress.close()
         r = self.renderer
-        if self.target is not None:
+        if self.target is not None or self.export_program is not None:
             r.makeCurrent()
             try:
                 r.export_framebuffer = None
                 self.target = None  # FBO is destroyed while its context is current.
+                if self.export_program is not None:
+                    r.program = self.original_program
+                    r.refresh_uniform_locations()
+                    self.export_program.removeAllShaders()
+                    self.export_program.deleteLater()
+                    self.export_program = None
             finally: r.doneCurrent()
         r.state = self.original_state; r.elapsed = self.original_elapsed; r.failed = self.original_failed
         r.export_in_progress = False
-        r.export_size = None; r.export_framebuffer = None; r.history_key = None
+        r.export_size = None; r.export_framebuffer = None; r.export_hdr = False; r.history_key = None
         r.update()
         if self.temp is not None: self.temp.cleanup()
         if error: QMessageBox.warning(self.parent, 'Ошибка экспорта', error)
