@@ -19,6 +19,29 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(t.evaluate(-1, {'unkeyed': 8})['unkeyed'], 8)
         self.assertEqual(t.evaluate(9, {})['center_x'], 5)
 
+    def test_synchronized_zoom_keeps_target_at_same_screen_position(self):
+        t = Timeline(4)
+        for name, start, end in [('center_x', 0., 1.), ('center_y', 0., -0.5), ('zoom', 1., 100.)]:
+            t.set_key(name, 0., start); t.set_key(name, 4., end)
+        target_x, target_y = 1. / .99, -.5 / .99
+        for time in (0., .5, 1., 2., 3., 4.):
+            value = t.evaluate(time, {})
+            self.assertAlmostEqual((target_x - value['center_x']) * value['zoom'], target_x, places=10)
+            self.assertAlmostEqual((target_y - value['center_y']) * value['zoom'], target_y, places=10)
+
+    def test_move_camera_group_is_atomic_and_keeps_curves(self):
+        t = Timeline(5)
+        for name in ('center_x', 'center_y', 'zoom'):
+            key = t.set_key(name, 1, 1.)
+            key.mode = 'sine'
+        t.set_key('center_y', 3, 2.)
+        with self.assertRaises(ValueError): t.move_keys(('center_x', 'center_y', 'zoom'), 1, 3)
+        self.assertTrue(all(t.tracks[n][0].time == 1 for n in ('center_x', 'center_y', 'zoom')))
+        self.assertTrue(t.move_keys(('center_x', 'center_y', 'zoom'), 1, 4))
+        self.assertTrue(all(t.tracks[n][-1].time == 4 for n in ('center_x', 'center_y', 'zoom')))
+        self.assertTrue(all(t.tracks[n][-1].mode == 'sine' for n in ('center_x', 'center_y', 'zoom')))
+        self.assertFalse(t.move_keys(('center_x',), 2, 3))
+
     def test_curves_endpoints_and_shapes(self):
         self.assertAlmostEqual(bezier_ease(0), 0, places=7)
         self.assertAlmostEqual(bezier_ease(1), 1, places=7)

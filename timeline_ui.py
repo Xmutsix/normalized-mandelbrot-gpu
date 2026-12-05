@@ -3,8 +3,8 @@ import json
 import math
 import time
 
-from PySide6.QtCore import Qt, QTimer, QPointF
-from PySide6.QtGui import QColor, QPainter, QPen, QPainterPath
+from PySide6.QtCore import Qt, QTimer, QPointF, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QPainterPath, QPolygonF
 from PySide6.QtWidgets import (QWidget, QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
     QLabel, QPushButton, QComboBox, QDoubleSpinBox, QSlider, QFileDialog, QMessageBox,
     QDialogButtonBox)
@@ -90,17 +90,55 @@ class CurveDialog(QDialog):
 
 
 class TimelineSlider(QSlider):
+    key_moved = Signal(int, int)
+    key_selected = Signal(int)
+
     def __init__(self):
         super().__init__(Qt.Horizontal)
         self.markers = []
+        self.drag_marker = None
+        self.drag_x = None
+        self.setMinimumHeight(32)
+        self.setToolTip('Ромб — ключ: нажмите или перетащите. Ползунок — время.')
+
+    def marker_x(self, marker):
+        return 10 + (self.width()-20) * (marker-self.minimum()) / max(1, self.maximum()-self.minimum())
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        painter = QPainter(self); painter.setPen(QPen(QColor('#ffbd69'), 2))
-        span = max(1, self.maximum() - self.minimum())
+        painter = QPainter(self); painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor('#47300b'), 1.5))
+        painter.setBrush(QColor('#ffbd69'))
         for marker in self.markers:
-            x = 8 + (self.width()-16) * (marker-self.minimum()) / span
-            painter.drawLine(int(x), 0, int(x), 7)
+            x = self.drag_x if marker == self.drag_marker and self.drag_x is not None else self.marker_x(marker)
+            y = self.height() / 2
+            painter.drawPolygon(QPolygonF([QPointF(x, y-8), QPointF(x+8, y), QPointF(x, y+8), QPointF(x-8, y)]))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.markers:
+            x = event.position().x()
+            nearest = min(self.markers, key=lambda m: abs(self.marker_x(m)-x))
+            if abs(self.marker_x(nearest)-x) <= 9:
+                self.drag_marker = nearest
+                self.drag_x = self.marker_x(nearest)
+                event.accept(); return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.drag_marker is not None:
+            self.drag_x = max(10., min(self.width()-10., event.position().x()))
+            self.update(); event.accept(); return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self.drag_marker is not None:
+            old = self.drag_marker
+            new = round(self.minimum() + (self.drag_x - 10) / max(1, self.width()-20) * (self.maximum()-self.minimum()))
+            self.drag_marker = self.drag_x = None
+            if abs(new-old) <= 3: self.key_selected.emit(old)
+            else: self.key_moved.emit(old, new)
+            self.update(); event.accept(); return
+        super().mouseReleaseEvent(event)
 
 
 class TimelinePanel(QWidget):
@@ -125,7 +163,10 @@ class TimelinePanel(QWidget):
             button = QPushButton(title); button.clicked.connect(action); top.addWidget(button)
         layout.addLayout(top)
         self.slider = TimelineSlider(); self.slider.setRange(0, 5000)
-        self.slider.valueChanged.connect(self.seek_ms); layout.addWidget(self.slider)
+        self.slider.valueChanged.connect(self.seek_ms)
+        self.slider.key_selected.connect(self.slider.setValue)
+        self.slider.key_moved.connect(self.move_key)
+        layout.addWidget(self.slider)
         bottom = QHBoxLayout()
         self.play_button = QPushButton('▶ Воспроизвести'); self.play_button.clicked.connect(self.toggle_play)
         bottom.addWidget(self.play_button)
@@ -151,6 +192,17 @@ class TimelinePanel(QWidget):
         self.slider.markers = [round(t*1000) for t in times]
         self.slider.update()
         self.info.setText('Ключи: ' + (', '.join(f'{t:g}' for t in times[:12]) + ('…' if len(times)>12 else '') if times else 'нет'))
+
+    def move_key(self, old_ms, new_ms):
+        self.stop()
+        try:
+            if self.timeline.move_keys(self.names(), old_ms / 1000.0, new_ms / 1000.0):
+                self.refresh()
+                self.slider.setValue(new_ms)
+                self.seek_ms(new_ms)
+        except ValueError as exc:
+            self.refresh()
+            self.info.setText(str(exc))
 
     def jump_key(self, direction):
         times = sorted({key.time for name in self.names() for key in self.timeline.tracks.get(name, [])})

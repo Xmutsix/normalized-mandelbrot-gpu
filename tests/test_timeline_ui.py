@@ -32,12 +32,34 @@ class TimelineUiTest(unittest.TestCase):
         state.center_x = 10.; state.zoom = 100.
         panel.add_key()
         panel.slider.setValue(2500)
-        self.assertAlmostEqual(state.center_x, 5.)
+        self.assertAlmostEqual(state.center_x, 10. * (1. - .1) / (1. - .01))
         self.assertAlmostEqual(state.zoom, 10.)
         panel.jump_key(1)
         self.assertEqual(panel.current, 5.)
         panel.toggle_play(); self.assertTrue(panel.timer.isActive())
         panel.stop(); self.assertFalse(panel.timer.isActive())
+        panel.close()
+
+    def test_drag_key_moves_camera_group(self):
+        from PySide6.QtCore import Qt, QPoint
+        from PySide6.QtTest import QTest
+        state = SimpleNamespace(center_x=0., center_y=0., zoom=1.)
+        def apply(values):
+            for name, value in values.items(): setattr(state, name, value)
+        panel = TimelinePanel(state, apply, lambda _: None)
+        panel.show(); self.qt.processEvents()
+        panel.add_key()
+        panel.slider.setValue(5000)
+        state.center_x = 1.; state.zoom = 10.; panel.add_key()
+        slider = panel.slider
+        y = slider.height() // 2
+        start = QPoint(round(slider.marker_x(0)), y)
+        end = QPoint(round(slider.marker_x(2500)), y)
+        QTest.mousePress(slider, Qt.LeftButton, Qt.NoModifier, start)
+        QTest.mouseMove(slider, end)
+        QTest.mouseRelease(slider, Qt.LeftButton, Qt.NoModifier, end)
+        times = [keys[0].time for name, keys in panel.timeline.tracks.items() if name in ('center_x', 'center_y', 'zoom')]
+        self.assertTrue(all(abs(t - 2.5) < .03 for t in times))
         panel.close()
 
     def test_export_uses_frame_times_samples_and_restores_state(self):

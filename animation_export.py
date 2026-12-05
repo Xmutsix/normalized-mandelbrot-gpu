@@ -5,9 +5,11 @@ import shutil
 import tempfile
 
 from animation import frame_count
+from video_encoding import ffmpeg_arguments
 
 from PySide6.QtCore import Qt, QTimer, QProcess
 from PySide6.QtOpenGL import QOpenGLFramebufferObject
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (QDialog, QFormLayout, QComboBox, QSpinBox, QDialogButtonBox,
                                QFileDialog, QMessageBox, QProgressDialog, QLabel)
 
@@ -20,6 +22,11 @@ class ExportDialog(QDialog):
         form = QFormLayout(self)
         self.mode = QComboBox(); self.mode.addItems(['Видео MP4 (FFmpeg)', 'Последовательность PNG'])
         form.addRow('Формат:', self.mode)
+        self.encoder = QComboBox()
+        self.encoder.addItem('NVIDIA NVENC (GPU)', 'h264_nvenc')
+        self.encoder.addItem('x264 (CPU)', 'libx264')
+        self.mode.currentIndexChanged.connect(lambda index: self.encoder.setEnabled(index == 0))
+        form.addRow('Кодирование видео:', self.encoder)
         self.preset = QComboBox(); self.preset.addItems(['Full HD 1920×1080', '4K UHD 3840×2160', 'Свое разрешение'])
         self.preset.currentIndexChanged.connect(self.set_preset); form.addRow('Разрешение:', self.preset)
         self.width = QSpinBox(); self.width.setRange(16, 7680); self.width.setValue(1920); form.addRow('Ширина:', self.width)
@@ -64,7 +71,7 @@ class ExportDialog(QDialog):
     def options(self):
         return {'video': self.mode.currentIndex() == 0, 'output': self.output,
                 'width': self.width.value(), 'height': self.height.value(),
-                'fps': self.fps.value(), 'samples': self.samples.currentData()}
+                'fps': self.fps.value(), 'samples': self.samples.currentData(), 'encoder': self.encoder.currentData()}
 
 
 class AnimationExport:
@@ -78,6 +85,7 @@ class AnimationExport:
         self.frame_count = frame_count(timeline.duration, options['fps'])
         self.frame = 0
         self.active = False
+        self.finished = False
         self.cancelled = False
         self.temp = None
         self.target = None
@@ -110,8 +118,12 @@ class AnimationExport:
             self.progress.show()
             self.active = True
             self.renderer.export_in_progress = True
+            if self.options['video']:
+                self.start_encoder()
             QTimer.singleShot(0, self.render_next)
         except Exception as exc:
+            if self.process is not None and self.process.state() != QProcess.NotRunning:
+                self.process.kill(); self.process.waitForFinished(3000)
             self.finish(str(exc))
 
     def frame_path(self, index):
@@ -120,6 +132,12 @@ class AnimationExport:
     def render_next(self):
         if not self.active: return
         if self.cancelled: self.finish(); return
+        if self.options['video']:
+            if self.process.state() == QProcess.NotRunning:
+                self.finish('FFmpeg завершился до окончания рендеринга:\n' + self.error_output[-2000:]); return
+            # At most one raw frame is queued in Qt, avoiding unbounded RAM use.
+            if self.process.bytesToWrite() > 0:
+                QTimer.singleShot(10, self.render_next); return
         r = self.renderer
         try:
             # Use an isolated state: user controls and the original view are not changed.
@@ -138,7 +156,17 @@ class AnimationExport:
                     r.paintGL()
                     if r.failed: raise RuntimeError('Ошибка GPU-рендеринга. Проверьте журнал и видеопамять.')
                 image = self.target.toImage()
-                if image.isNull() or not image.save(self.frame_path(self.frame), 'PNG'):
+                if image.isNull():
+                    raise RuntimeError('Не удалось прочитать кадр из GPU.')
+                if self.options['video']:
+                    image = image.convertToFormat(QImage.Format_RGBA8888)
+                    data = bytes(image.bits())
+                    expected = self.options['width'] * self.options['height'] * 4
+                    if len(data) != expected:
+                        raise RuntimeError('Некорректный размер пиксельного буфера.')
+                    if self.process.write(data) != expected:
+                        raise RuntimeError('Не удалось передать кадр в FFmpeg.')
+                elif not image.save(self.frame_path(self.frame), 'PNG'):
                     raise RuntimeError('Не удалось записать PNG-кадр; проверьте свободное место и права доступа.')
             finally:
                 r.doneCurrent()
@@ -151,24 +179,30 @@ class AnimationExport:
             if self.frame < self.frame_count:
                 QTimer.singleShot(0, self.render_next)
             elif self.options['video']:
-                self.encode()
+                self.progress.setLabelText('Завершение кодирования FFmpeg…')
+                self.progress.setRange(0, 0)
+                self.process.closeWriteChannel()
             else:
                 self.finish()
         except Exception as exc:
+            if self.process is not None and self.process.state() != QProcess.NotRunning:
+                self.active = False
+                self.process.kill(); self.process.waitForFinished(3000)
             self.finish(str(exc))
 
-    def encode(self):
-        self.progress.setLabelText('Кодирование MP4 с помощью FFmpeg…')
-        self.progress.setRange(0, 0)
+    def start_encoder(self):
         self.process = QProcess(self.parent)
         self.process.setProcessChannelMode(QProcess.MergedChannels)
         self.process.readyReadStandardOutput.connect(self.read_process_output)
         self.process.finished.connect(self.encoding_finished)
         self.process.errorOccurred.connect(self.encoding_error)
         self.video_temp = os.path.join(self.directory, 'result.mp4')
-        self.process.start(shutil.which('ffmpeg'), ['-y', '-framerate', str(self.options['fps']),
-            '-start_number', '0', '-i', os.path.join(self.directory, '%06d.png'),
-            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', self.video_temp])
+        encoder = self.options.get('encoder', 'h264_nvenc')
+        args = ffmpeg_arguments(self.options['width'], self.options['height'],
+                                self.options['fps'], encoder, self.video_temp)
+        self.process.start(shutil.which('ffmpeg'), args)
+        if not self.process.waitForStarted(3000):
+            raise RuntimeError('Не удалось запустить FFmpeg: ' + self.process.errorString())
 
     def read_process_output(self):
         self.error_output = (self.error_output + bytes(self.process.readAllStandardOutput()).decode('utf-8', 'replace'))[-8000:]
@@ -177,8 +211,8 @@ class AnimationExport:
         if not self.active: return
         self.read_process_output()
         if self.cancelled: self.finish(); return
-        if code != 0 or status != QProcess.NormalExit:
-            self.finish('FFmpeg не смог создать видео:\n' + self.error_output[-2000:]); return
+        if code != 0 or status != QProcess.NormalExit or self.frame != self.frame_count:
+            self.finish('FFmpeg не смог создать видео. Для NVENC необходимы совместимый FFmpeg и драйвер; можно выбрать x264:\n' + self.error_output[-2000:]); return
         try:
             os.replace(self.video_temp, self.options['output'])
         except OSError as exc:
@@ -200,6 +234,8 @@ class AnimationExport:
             self.finish()
 
     def finish(self, error=None):
+        if self.finished: return
+        self.finished = True
         self.active = False
         if self.progress is not None:
             self.progress.canceled.disconnect(self.cancel)

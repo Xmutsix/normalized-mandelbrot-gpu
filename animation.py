@@ -84,6 +84,24 @@ class Timeline:
         self.tracks[name] = [k for k in keys if k.time != round(time, 3)]
         if not self.tracks[name]: self.tracks.pop(name, None)
 
+    def move_keys(self, names, old_time, new_time):
+        """Move selected keys atomically; never overwrite keys at the destination."""
+        old_time, new_time = round(old_time, 3), round(new_time, 3)
+        if not math.isfinite(new_time) or not 0 <= new_time <= self.duration:
+            raise ValueError('Время за пределами таймлайна')
+        selected = []
+        for name in names:
+            keys = self.tracks.get(name, [])
+            source = next((k for k in keys if k.time == old_time), None)
+            if source is None: continue
+            if new_time != old_time and any(k.time == new_time for k in keys):
+                raise ValueError('В этом времени уже есть ключ: перенос отменён')
+            selected.append((keys, source))
+        for keys, key in selected:
+            key.time = new_time
+            keys.sort(key=lambda k: k.time)
+        return bool(selected)
+
     def evaluate(self, time, baseline):
         result = dict(baseline)
         for name, keys in self.tracks.items():
@@ -106,6 +124,29 @@ class Timeline:
                         value = left.value + (right.value - left.value) * t
                         result[name] = int(round(value)) if kind == 'integer' else value
                     break
+        # Coordinated camera keys use viewport-scale interpolation for position.
+        # This keeps the eventual zoom target fixed on screen for a zoom-to-point,
+        # unlike linear world-coordinate motion combined with exponential zoom.
+        tracks = [self.tracks.get(name, []) for name in CAMERA]
+        if all(tracks):
+            for z0, z1 in zip(tracks[2], tracks[2][1:]):
+                if not (z0.time < time < z1.time) or z0.mode == 'hold': continue
+                pair = []
+                for keys in tracks[:2]:
+                    left = next((k for k in keys if k.time == z0.time), None)
+                    right = next((k for k in keys if k.time == z1.time), None)
+                    if not left or not right or left.mode != z0.mode or left.curve != z0.curve:
+                        break
+                    # No extra position keys within the zoom segment.
+                    if any(z0.time < k.time < z1.time for k in keys): break
+                    pair.append((left, right))
+                if len(pair) != 2: break
+                denominator = 1.0 - z0.value / z1.value
+                if abs(denominator) < 1e-12: break
+                fraction = (1.0 - z0.value / result['zoom']) / denominator
+                for name, (left, right) in zip(CAMERA[:2], pair):
+                    result[name] = left.value + (right.value - left.value) * fraction
+                break
         return result
 
     def to_dict(self):
