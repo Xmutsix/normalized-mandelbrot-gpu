@@ -5,6 +5,7 @@ import shutil
 import tempfile
 
 from animation import frame_count
+from fractal_scene import scene_values, apply_scene_values
 from video_encoding import ffmpeg_arguments
 
 from PySide6.QtCore import Qt, QTimer, QProcess
@@ -107,6 +108,10 @@ class AnimationExport:
         self.original_program = getattr(renderer, 'program', None)
         self.export_program = None
         self.baseline = copy.deepcopy(vars(renderer.state))
+        self.original_scene = getattr(renderer, 'scene', None)
+        if self.original_scene is not None:
+            self.scene_snapshot = copy.deepcopy(self.original_scene)
+            self.baseline.update(scene_values(self.scene_snapshot))
         self.baseline['high_precision'] = options.get('high_precision', self.baseline.get('high_precision', False))
         self.frame_count = frame_count(timeline.duration, options['fps'])
         self.frame = 0
@@ -179,7 +184,11 @@ class AnimationExport:
             # Use an isolated state: user controls and the original view are not changed.
             values = self.timeline.evaluate(self.frame / self.options['fps'], self.baseline)
             state = copy.deepcopy(self.original_state)
-            for name, value in values.items(): setattr(state, name, value)
+            for name, value in values.items():
+                if hasattr(state, name): setattr(state, name, value)
+            if self.original_scene is not None:
+                r.scene = copy.deepcopy(self.scene_snapshot)
+                apply_scene_values(r.scene, values)
             r.state = state
             r.elapsed = self.frame / self.options['fps']
             r.export_size = (self.options['width'], self.options['height'])
@@ -212,6 +221,7 @@ class AnimationExport:
             finally:
                 r.doneCurrent()
                 r.state = self.original_state
+                if self.original_scene is not None: r.scene = self.original_scene
                 r.elapsed = self.original_elapsed
                 r.export_size = None; r.export_framebuffer = None; r.export_hdr = False; r.history_key = None
             self.frame += 1
@@ -295,6 +305,7 @@ class AnimationExport:
                     self.export_program.deleteLater()
                     self.export_program = None
             finally: r.doneCurrent()
+        if self.original_scene is not None: r.scene = self.original_scene
         r.state = self.original_state; r.elapsed = self.original_elapsed; r.failed = self.original_failed
         r.export_in_progress = False
         r.export_size = None; r.export_framebuffer = None; r.export_hdr = False; r.history_key = None

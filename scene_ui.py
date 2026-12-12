@@ -14,7 +14,7 @@ class ScenePanel(QGroupBox):
         self.scene = renderer.scene
         self.loading = False
         layout = QVBoxLayout(self)
-        self.enabled = QCheckBox('Включить сцену (FP32)')
+        self.enabled = QCheckBox('Включить сцену')
         self.enabled.toggled.connect(self.scene_settings)
         layout.addWidget(self.enabled)
         self.tree = QTreeWidget(); self.tree.setHeaderLabels(['Объекты']); self.tree.setMaximumHeight(145)
@@ -34,15 +34,15 @@ class ScenePanel(QGroupBox):
         self.move_object = QCheckBox('ЛКМ перемещает выбранный объект'); layout.addWidget(self.move_object)
         self.fields = {}
         for name, label, lo, hi, default, step, decimals in [
-            ('x','Положение X:',-1000000,1000000,0,.1,6), ('y','Положение Y:',-1000000,1000000,0,.1,6),
-            ('scale','Масштаб:',.000001,1000000,1,.1,6), ('c_x','Julia Re(c):',-100,100,-.8,.01,6),
-            ('c_y','Julia Im(c):',-100,100,.156,.01,6), ('radius','Радиус локально:',.000001,1000000,2,.1,6),
+            ('x','Положение X:',-1000000,1000000,0,.1,12), ('y','Положение Y:',-1000000,1000000,0,.1,12),
+            ('scale','Масштаб:',.000001,1000000,1,.1,6), ('c_x','Julia Re(c):',-100,100,-.8,.01,12),
+            ('c_y','Julia Im(c):',-100,100,.156,.01,12), ('radius','Радиус локально:',.000001,1000000,2,.1,6),
             ('softness','Плавность края:',0,1,.5,.05,3)]:
             spin = self.spin(lo, hi, default, step, decimals)
             spin.valueChanged.connect(self.field_changed); self.fields[name]=spin; form.addRow(label,spin)
         self.iterations = QSpinBox(); self.iterations.setRange(1,2048); self.iterations.valueChanged.connect(self.field_changed)
         form.addRow('Итерации:', self.iterations)
-        note = QLabel('Граф узлов добавляется как копия текущего применённого графа. Цвет — общее окрашивание; сцена использует FP32 и отдельную escape-time модель.')
+        note = QLabel('Граф узлов добавляется как копия текущего применённого графа. Номер объекта соответствует дорожкам таймлайна. Сцена использует общие настройки окраски и нормализации.')
         note.setWordWrap(True); layout.addWidget(note)
         self.refresh_fields()
 
@@ -63,7 +63,7 @@ class ScenePanel(QGroupBox):
         try:
             self.tree.clear()
             for obj in self.scene.objects:
-                item=QTreeWidgetItem([obj.name]); item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item=QTreeWidgetItem([f'{obj.slot+1}: {obj.name}']); item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setCheckState(0, Qt.Checked if obj.enabled else Qt.Unchecked); self.tree.addTopLevelItem(item)
             if self.scene.objects: self.tree.setCurrentItem(self.tree.topLevelItem(min(selected,len(self.scene.objects)-1)))
         finally: self.loading=False
@@ -92,7 +92,13 @@ class ScenePanel(QGroupBox):
 
     def delete(self):
         i=self.selected_index()
-        if i>=0: self.structural_change(lambda: self.scene.objects.pop(i), i)
+        if i>=0:
+            obj=self.scene.objects[i]
+            timeline=getattr(self, 'timeline_panel', None)
+            if timeline and any(name.startswith(f'scene_{obj.slot}_') for name in timeline.timeline.tracks):
+                if QMessageBox.question(self, 'Удаление объекта', 'Удалить объект и все его ключи анимации?') != QMessageBox.Yes: return
+            self.structural_change(lambda: self.scene.objects.pop(i), i)
+            if obj not in self.scene.objects and timeline: timeline.remove_scene_slot(obj.slot)
 
     def refresh_fields(self, *_):
         if self.loading: return

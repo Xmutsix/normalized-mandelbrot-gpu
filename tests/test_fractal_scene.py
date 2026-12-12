@@ -53,4 +53,39 @@ class SceneModelTest(unittest.TestCase):
         self.assertIn('u_scene_local ? 1.0-smoothstep',source)
         self.assertIn('min(totalWeight,1.0)',source)
 
+
+class SceneAnimationTest(unittest.TestCase):
+    def test_animation_survives_other_object_deletion_and_export_copy(self):
+        import copy
+        from animation import Timeline
+        from fractal_scene import scene_values, apply_scene_values
+        scene = FractalScene(); scene.add(SceneObject(x=-2)); scene.add(SceneObject(x=2))
+        self.assertEqual([o.slot for o in scene.objects], [0,1])
+        timeline=Timeline(10)
+        timeline.set_key('scene_1_x', 0, 2.0); timeline.set_key('scene_1_x', 10, 0.0)
+        timeline.set_key('scene_coupling', 0, 0.0); timeline.set_key('scene_coupling', 10, 1.0)
+        scene.objects.pop(0)
+        before = scene_values(scene)
+        exported = copy.deepcopy(scene)
+        apply_scene_values(exported, timeline.evaluate(5, before))
+        self.assertAlmostEqual(exported.objects[0].x, 1.0)
+        self.assertAlmostEqual(exported.coupling, .5)
+        self.assertEqual(scene.objects[0].x, 2.0)
+        self.assertEqual(Timeline.from_dict(timeline.to_dict()).evaluate(5, before)['scene_1_x'], 1.0)
+        scene.add(SceneObject())
+        self.assertEqual([o.slot for o in scene.objects], [1, 0])
+
+    def test_scene_key_bounds_and_fp64_generation(self):
+        from animation import Timeline
+        t=Timeline()
+        for name,value in [('scene_0_scale',0), ('scene_0_softness',2), ('scene_0_iterations',0), ('scene_coupling',-1)]:
+            with self.assertRaises(ValueError): t.set_key(name,0,value)
+        source=scene_glsl(FractalScene(), True)
+        self.assertIn('void renderScene64(dvec2 point)',source)
+        self.assertIn('dvec2(u_scene_pos_low[j])',source)
+        self.assertIn('normalizeZ(',source)
+        self.assertIn('u_color_mode==3',source)
+        self.assertIn('smoothEscape',source)
+
+
 if __name__ == '__main__': unittest.main()

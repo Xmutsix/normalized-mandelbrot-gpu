@@ -20,6 +20,16 @@ PARAMETERS = {
     'animate': ('Лёгкая анимация', 'discrete'),
     'samples': ('Выборки предпросмотра', 'discrete'),
 }
+# Stable object slots are independent of tree order.
+SCENE_FIELDS = {'x': ('X', 'continuous'), 'y': ('Y', 'continuous'),
+                'scale': ('масштаб', 'zoom'), 'c_x': ('Julia Re(c)', 'continuous'),
+                'c_y': ('Julia Im(c)', 'continuous'), 'radius': ('радиус', 'zoom'),
+                'softness': ('плавность', 'continuous'), 'iterations': ('итерации', 'integer')}
+PARAMETERS['scene_coupling'] = ('Сцена: сила связи', 'continuous')
+for slot in range(4):
+    for field_name, (label, kind) in SCENE_FIELDS.items():
+        PARAMETERS[f'scene_{slot}_{field_name}'] = (f'Объект {slot+1}: {label}', kind)
+
 CAMERA = ('center_x', 'center_y', 'zoom')
 DEFAULT_CURVE = (0.3333333333, 0.3333333333, 0.6666666667, 0.6666666667)
 
@@ -189,6 +199,10 @@ def validate_value(name, value):
         if type(value) is not bool: raise ValueError('Некорректное логическое значение')
     elif type(value) not in (int, float) or not math.isfinite(value):
         raise ValueError('Некорректное значение')
+    elif name == 'scene_coupling' and not 0 <= value <= 1: raise ValueError('Связь должна быть от 0 до 1')
+    elif name.startswith('scene_') and name.endswith('_softness') and not 0 <= value <= 1: raise ValueError('Плавность должна быть от 0 до 1')
+    elif name.startswith('scene_') and name.endswith('_iterations') and (type(value) is not int or not 1 <= value <= 2048): raise ValueError('Некорректные итерации объекта')
+    elif name.startswith('scene_') and (name.endswith('_scale') or name.endswith('_radius')) and not 1e-6 <= value <= 1e6: raise ValueError('Размер объекта вне диапазона')
     elif kind == 'zoom' and not 1e-12 <= value <= 1e12:
         raise ValueError('Масштаб вне диапазона')
     elif name == 'iterations' and (type(value) is not int or not 0 <= value <= 2000):
