@@ -71,7 +71,8 @@ class TimelineUiTest(unittest.TestCase):
             def makeCurrent(self): pass
             def doneCurrent(self): pass
             def update(self): pass
-            def paintGL(self): self.records.append((self.elapsed, self.state.center_x))
+            def paintGL(self):
+                self.records.append((self.elapsed, self.state.center_x, self.export_tile, self.export_tile_last))
         class Image:
             def isNull(self): return False
             def save(self, path, fmt):
@@ -85,7 +86,7 @@ class TimelineUiTest(unittest.TestCase):
             timeline = Timeline(.1)
             timeline.set_key('center_x', 0., 0.); timeline.set_key('center_x', .1, 10.)
             renderer = Renderer(); original = renderer.state
-            options = dict(video=False, output=directory, width=64, height=64, fps=20, samples=2)
+            options = dict(video=False, output=directory, width=64, height=64, fps=20, samples=2, tile_size=32)
             pending = []
             parent = QWidget()
             with patch.object(animation_export, 'QOpenGLFramebufferObject', Target), \
@@ -96,11 +97,48 @@ class TimelineUiTest(unittest.TestCase):
                 job.start()
                 while pending: pending.pop(0)()
                 warning.assert_not_called()
-            self.assertEqual(renderer.records, [(0., 0.), (0., 0.), (.05, 5.), (.05, 5.)])
+            self.assertEqual(len(renderer.records), 16)
+            tiles = [(0,0,32,32), (32,0,32,32), (0,32,32,32), (32,32,32,32)]
+            for i, (elapsed, x, tile, last) in enumerate(renderer.records):
+                self.assertEqual((elapsed, x), (0., 0.) if i < 8 else (.05, 5.))
+                self.assertEqual(tile, tiles[i % 4])
+                self.assertEqual(last, i % 4 == 3)
             self.assertIs(renderer.state, original)
             self.assertEqual(renderer.elapsed, 17.)
             self.assertFalse(renderer.export_in_progress)
             self.assertEqual(sorted(os.listdir(directory)), ['000000.png', '000001.png'])
+            parent.close()
+
+    def test_cancel_between_tiles_restores_renderer_and_does_not_save_partial_frame(self):
+        class Renderer:
+            def __init__(self):
+                self.state = SimpleNamespace(center_x=1.)
+                self.elapsed = 12.; self.failed = False; self.history_key = None; self.records = []
+            def makeCurrent(self): pass
+            def doneCurrent(self): pass
+            def update(self): pass
+            def paintGL(self): self.records.append(self.export_tile)
+        class Target:
+            def __init__(self, width, height): pass
+            def isValid(self): return True
+            def toImage(self): raise AssertionError('Partial frame should not be read')
+        with tempfile.TemporaryDirectory() as directory:
+            renderer=Renderer(); original=renderer.state; parent=QWidget(); pending=[]
+            options=dict(video=False, output=directory, width=64, height=64, fps=20, samples=2, tile_size=32)
+            with patch.object(animation_export, 'QOpenGLFramebufferObject', Target), \
+                 patch.object(animation_export.QTimer, 'singleShot', side_effect=lambda _, cb: pending.append(cb)), \
+                 patch.object(animation_export.QMessageBox, 'information'), \
+                 patch.object(animation_export.QMessageBox, 'warning') as warning:
+                job=animation_export.AnimationExport(renderer, Timeline(.1), options, parent)
+                job.start(); pending.pop(0)(); job.cancel()
+                while pending: pending.pop(0)()
+                warning.assert_not_called()
+            self.assertEqual(len(renderer.records), 1)
+            self.assertIs(renderer.state, original)
+            self.assertEqual(renderer.elapsed, 12.)
+            self.assertFalse(renderer.export_in_progress)
+            self.assertIsNone(renderer.export_tile)
+            self.assertEqual(os.listdir(directory), [])
             parent.close()
 
 if __name__ == '__main__': unittest.main()
