@@ -9,6 +9,7 @@ import copy
 from dataclasses import dataclass
 
 from node_graph import compile_glsl, make_preset
+from fractal_scene import FractalScene, scene_glsl
 from graph_editor import GraphEditor
 from timeline_ui import TimelinePanel
 from deep_precision import fp64_shader, split_float
@@ -664,6 +665,9 @@ class MandelbrotWidget(QOpenGLWidget):
         self.debug_panel = debug_panel
         self.is_preview = is_preview
         self.custom_graph = make_preset('mandelbrot')
+        self.scene = FractalScene()
+        self.scene_revision = 0
+        self.scene_panel = None
 
         self.program = None
         self.vao = None
@@ -872,10 +876,48 @@ class MandelbrotWidget(QOpenGLWidget):
             self.failed = True
             self.debug_panel.set_status("ОШИБКА initializeGL")
 
-    @staticmethod
-    def custom_shader_source(graph, high_precision=False):
+    def custom_shader_source(self, graph, high_precision=False):
         source = FRAGMENT_SHADER.replace('// CUSTOM_GRAPH_BODY', compile_glsl(graph))
+        source = source.replace('void main()\n{\n    float aspect', scene_glsl(self.scene) + '\nvoid main()\n{\n    float aspect')
+        source = source.replace('    // Geometric fractals live', '    if (u_scene_enabled) { renderScene(point); return; }\n\n    // Geometric fractals live')
         return fp64_shader(source) if high_precision else source
+
+    def update_scene_program(self):
+        if not self.opengl_ready:
+            return
+        self.makeCurrent()
+        try:
+            candidate = self.build_fractal_program(self.custom_graph, self.state.high_precision)
+            old = self.program
+            self.program = candidate
+            self.refresh_uniform_locations()
+            old.removeAllShaders(); old.deleteLater()
+        finally:
+            self.doneCurrent()
+        self.scene_changed()
+
+    def scene_changed(self):
+        self.scene_revision += 1
+        self.history_key = None
+        self.update()
+
+    def set_scene_uniforms(self, functions):
+        scene = self.scene
+        loc = self.program.uniformLocation
+        functions.glUniform1i(loc('u_scene_enabled'), int(scene.enabled))
+        functions.glUniform1i(loc('u_scene_local'), int(scene.local))
+        functions.glUniform1f(loc('u_scene_coupling'), scene.coupling)
+        functions.glUniform1i(loc('u_scene_count'), len(scene.objects))
+        for i, obj in enumerate(scene.objects):
+            def name(n): return f'u_scene_{n}[{i}]'
+            functions.glUniform1i(loc(name('formula')), obj.formula)
+            functions.glUniform1i(loc(name('iterations')), obj.iterations)
+            functions.glUniform1i(loc(name('visible')), int(obj.enabled))
+            functions.glUniform2f(loc(name('pos')), obj.x, obj.y)
+            functions.glUniform2f(loc(name('c')), obj.c_x, obj.c_y)
+            functions.glUniform1f(loc(name('scale')), obj.scale)
+            functions.glUniform1f(loc(name('radius')), obj.radius)
+            functions.glUniform1f(loc(name('softness')), obj.softness)
 
     def refresh_uniform_locations(self):
         self.loc_resolution = self.program.uniformLocation("u_resolution")
@@ -1082,6 +1124,7 @@ class MandelbrotWidget(QOpenGLWidget):
                 self.loc_animate, int(bool(self.state.animate))
             )
 
+            self.set_scene_uniforms(functions)
             functions.glUniform1i(self.loc_formula, self.state.formula)
             functions.glUniform1i(self.loc_plane, self.state.plane)
             functions.glUniform2f(self.loc_fixed_c, self.state.fixed_c_x, self.state.fixed_c_y)
@@ -1169,6 +1212,15 @@ class MandelbrotWidget(QOpenGLWidget):
         scale = 3.5 / max(self.state.zoom, 1e-12)
 
         aspect = self.width() / max(self.height(), 1)
+
+        if self.scene.enabled and self.scene_panel is not None and self.scene_panel.move_object.isChecked():
+            obj = self.scene_panel.selected_object()
+            if obj is not None:
+                obj.x += delta.x() * 2.0 * scale / max(self.height(), 1)
+                obj.y -= delta.y() * 2.0 * scale / max(self.height(), 1)
+                self.scene_panel.refresh_fields()
+                self.scene_changed()
+            return
 
         self.state.center_x -= (
             delta.x() / max(self.width(), 1)
@@ -1939,6 +1991,10 @@ class MainWindow(QMainWindow):
 
         self.fractal = MandelbrotWidget(self.state, self.debug)
         self.controls = Controls(self.state, self.fractal)
+        from scene_ui import ScenePanel
+        self.scene_panel = ScenePanel(self.fractal)
+        self.fractal.scene_panel = self.scene_panel
+        self.controls.layout().insertWidget(2, self.scene_panel)
 
         self.controls.setMinimumWidth(360)
         self.controls.setMaximumWidth(460)
@@ -1979,7 +2035,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, 'Экспорт', 'Рендерер OpenGL ещё не готов или завершился с ошибкой.')
             return
         options = dialog.options()
-        if options['high_precision']:
+        if options['high_precision'] and self.fractal.scene.enabled:
+            reply = QMessageBox.question(self, 'FP64 и Fractal Mix', 'Сцена Fractal Mix вычисляется в FP32, даже если включена FP64. Продолжить?')
+            if reply != QMessageBox.Yes: return
+        elif options['high_precision']:
             from deep_precision import unsupported_times
             unsupported = unsupported_times(timeline, vars(self.state))
             if unsupported:
