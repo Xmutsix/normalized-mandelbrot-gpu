@@ -208,6 +208,38 @@ class ShaderTest(unittest.TestCase):
         history.release()
         return data
 
+    def test_tiled_accumulation_matches_full_frame_on_gpu(self):
+        from render_tiles import TileSchedule
+        width, height, samples = 47, 39, 4
+        defaults = dict(u_resolution=(float(width), float(height)), u_center=(-.5, 0.), u_scale=2.,
+                        u_iterations=40, u_normalization=0, u_strength=1., u_allow_reflection=True,
+                        u_initial=0, u_color_mode=0, u_time=0., u_animate=False, u_formula=0,
+                        u_plane=0, u_fixed_c=(-.8,.156), u_fixed_z=(0.,0.), u_geometry_ratio=2.,
+                        u_geometry_rotation=0., u_history=0, u_palette=0, u_color_low=(0.,0.,0.),
+                        u_color_high=(1.,1.,1.), u_threshold=.5)
+        for name, value in defaults.items(): self.program[name].value = value
+        def render(tile_size):
+            textures = [self.ctx.texture((width,height),4,dtype='f4') for _ in range(2)]
+            fbos = [self.ctx.framebuffer(color_attachments=[tex]) for tex in textures]
+            schedule = TileSchedule(width,height,samples,tile_size)
+            try:
+                self.ctx.viewport = (0,0,width,height)
+                while not schedule.done:
+                    sample, tile, _ = schedule.current()
+                    fbos[sample % 2].use(); textures[1-sample % 2].use(location=0)
+                    self.ctx.scissor = tile
+                    self.program['u_sample_count'].value = sample
+                    self.program['u_jitter'].value = ((sample % 2)*.25, (sample % 3)*.125)
+                    self.vao.render(vertices=3)
+                    schedule.advance()
+                self.ctx.scissor = None
+                return fbos[(samples-1)%2].read(components=4,dtype='f4')
+            finally:
+                self.ctx.scissor = None
+                for fbo in fbos: fbo.release()
+                for texture in textures: texture.release()
+        self.assertEqual(render(100), render(13))
+
     def test_random_graphs_compile_on_gpu(self):
         from graph_randomizer import generate_candidates
         graphs, _, _ = generate_candidates(5, 123)

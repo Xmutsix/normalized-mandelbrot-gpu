@@ -680,6 +680,9 @@ class MandelbrotWidget(QOpenGLWidget):
         self.export_in_progress = False
         self.export_framebuffer = None
         self.export_samples = 1
+        self.export_tile = None
+        self.export_tile_last = True
+        self.export_sync_gpu = False
         self.export_hdr = False
         self.export_hdr_peak = 1000.0
         self.opengl_ready = False
@@ -726,6 +729,8 @@ class MandelbrotWidget(QOpenGLWidget):
     # --------------------------------------------------------
 
     def tick(self):
+        if self.export_in_progress:
+            return
         self.elapsed += 0.016
         now = time.monotonic()
 
@@ -1045,7 +1050,8 @@ class MandelbrotWidget(QOpenGLWidget):
         self.history_key = None
 
     def paintGL(self):
-        self.frame_counter += 1
+        if self.export_size is None and not self.export_in_progress:
+            self.frame_counter += 1
         if self.export_in_progress and self.export_size is None:
             return
         if not self.opengl_ready:
@@ -1085,6 +1091,11 @@ class MandelbrotWidget(QOpenGLWidget):
                 raise RuntimeError("Не удалось привязать буфер накопления")
             functions.glDisable(0x0BE2)  # GL_BLEND
             functions.glDisable(0x0B71)  # GL_DEPTH_TEST
+            if self.export_size is not None and self.export_tile is not None:
+                functions.glEnable(0x0C11)  # GL_SCISSOR_TEST, full-frame viewport retained
+                functions.glScissor(*self.export_tile)
+            else:
+                functions.glDisable(0x0C11)
 
             if not self.program.bind():
                 raise RuntimeError(
@@ -1165,10 +1176,21 @@ class MandelbrotWidget(QOpenGLWidget):
             functions.glDrawArrays(0x0004, 0, 3)
             self.vao.release()
             self.program.release()
-            self.sample_count += 1
-            self.display_history(functions)
+            functions.glDisable(0x0C11)
+            # Never swap accumulation buffers until every pixel of this sample is written.
+            if self.export_size is None or self.export_tile is None or self.export_tile_last:
+                self.sample_count += 1
+            if self.export_size is None or self.sample_count >= target:
+                self.display_history(functions)
+            # Bound driver queue depth: a single tile may block, not an entire frame.
+            if self.export_size is not None and self.export_sync_gpu:
+                functions.glFinish()
 
         except Exception:
+            try:
+                if self.context(): self.context().functions().glDisable(0x0C11)
+            except Exception:
+                pass
             text = traceback.format_exc()
             log("paintGL() ERROR:\n" + text, logging.ERROR)
             self.debug_panel.set_status("ОШИБКА paintGL")

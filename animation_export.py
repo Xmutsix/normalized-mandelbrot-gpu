@@ -7,10 +7,12 @@ import tempfile
 from animation import frame_count
 from fractal_scene import scene_values, apply_scene_values
 from video_encoding import ffmpeg_arguments
+from render_tiles import TileSchedule
 
 from PySide6.QtCore import Qt, QTimer, QProcess
 from PySide6.QtOpenGL import QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat
 from PySide6.QtGui import QImage
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (QDialog, QFormLayout, QComboBox, QSpinBox, QDialogButtonBox,
                                QFileDialog, QMessageBox, QProgressDialog, QLabel, QCheckBox)
 
@@ -48,6 +50,13 @@ class ExportDialog(QDialog):
         self.samples = QComboBox()
         for count in (1, 8, 16, 32, 64): self.samples.addItem(str(count), count)
         self.samples.setCurrentIndex(1); form.addRow('Выборок на кадр:', self.samples)
+        self.tile_size = QComboBox()
+        for size in (128, 256, 512, 1024): self.tile_size.addItem(f'{size} × {size}', size)
+        self.tile_size.setCurrentIndex(2)
+        self.tile_size.setToolTip('Меньше плитка — чаще отклик и отмена, но выше накладные расходы. Качество не меняется.')
+        form.addRow('Плитка GPU:', self.tile_size)
+        self.sync_gpu = QCheckBox('Ограничить очередь GPU (лучше отклик, может быть медленнее)')
+        self.sync_gpu.setChecked(True); form.addRow('', self.sync_gpu)
         form.addRow('Длительность:', QLabel(f'{duration:g} с'))
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.validate_and_accept); buttons.rejected.connect(self.reject)
@@ -95,11 +104,12 @@ class ExportDialog(QDialog):
                 'width': self.width.value(), 'height': self.height.value(),
                 'fps': self.fps.value(), 'samples': self.samples.currentData(), 'encoder': self.encoder.currentData(),
                 'bitrate_mbps': self.bitrate.value(), 'hdr': self.mode.currentIndex() == 0 and self.hdr.isChecked(),
-                'hdr_peak': self.hdr_peak.value(), 'high_precision': self.fp64.isChecked()}
+                'hdr_peak': self.hdr_peak.value(), 'high_precision': self.fp64.isChecked(),
+                'tile_size': self.tile_size.currentData(), 'sync_gpu': self.sync_gpu.isChecked()}
 
 
 class AnimationExport:
-    """Main-thread OpenGL rendering; event loop runs between frames for cancellation."""
+    """Incremental main-thread GPU rendering, yielding between tiles and samples."""
     def __init__(self, renderer, timeline, options, parent):
         self.renderer, self.timeline, self.options, self.parent = renderer, copy.deepcopy(timeline), options, parent
         self.original_state = renderer.state
@@ -123,6 +133,10 @@ class AnimationExport:
         self.process = None
         self.error_output = ''
         self.progress = None
+        self.schedule = None
+        self.frame_state = None
+        self.frame_scene = None
+        self.paused_previews = []
 
     def start(self):
         try:
@@ -159,6 +173,11 @@ class AnimationExport:
             self.progress.show()
             self.active = True
             self.renderer.export_in_progress = True
+            # Pause any separate modeless node-editor previews as well as the main view.
+            for widget in self.parent.findChildren(QOpenGLWidget):
+                if widget is not self.renderer and getattr(widget, 'is_preview', False):
+                    self.paused_previews.append((widget, widget.export_in_progress))
+                    widget.export_in_progress = True
             if self.options['video']:
                 self.start_encoder()
             QTimer.singleShot(0, self.render_next)
@@ -181,49 +200,66 @@ class AnimationExport:
                 QTimer.singleShot(10, self.render_next); return
         r = self.renderer
         try:
-            # Use an isolated state: user controls and the original view are not changed.
-            values = self.timeline.evaluate(self.frame / self.options['fps'], self.baseline)
-            state = copy.deepcopy(self.original_state)
-            for name, value in values.items():
-                if hasattr(state, name): setattr(state, name, value)
-            if self.original_scene is not None:
-                r.scene = copy.deepcopy(self.scene_snapshot)
-                apply_scene_values(r.scene, values)
-            r.state = state
+            if self.schedule is None:
+                # Freeze one state per frame; all tiles and samples see exactly the same time.
+                values = self.timeline.evaluate(self.frame / self.options['fps'], self.baseline)
+                self.frame_state = copy.deepcopy(self.original_state)
+                for name, value in values.items():
+                    if hasattr(self.frame_state, name): setattr(self.frame_state, name, value)
+                if self.original_scene is not None:
+                    self.frame_scene = copy.deepcopy(self.scene_snapshot)
+                    apply_scene_values(self.frame_scene, values)
+                self.schedule = TileSchedule(self.options['width'], self.options['height'],
+                                             self.options['samples'], self.options.get('tile_size', 512))
+                r.history_key = None
+            sample, tile, last_tile = self.schedule.current()
+            if self.original_scene is not None: r.scene = self.frame_scene
+            r.state = self.frame_state
             r.elapsed = self.frame / self.options['fps']
             r.export_size = (self.options['width'], self.options['height'])
             r.export_framebuffer = self.target
             r.export_samples = self.options['samples']
+            r.export_tile = tile
+            r.export_tile_last = last_tile
+            r.export_sync_gpu = self.options.get('sync_gpu', True)
             r.export_hdr = self.options.get('hdr', False)
             r.export_hdr_peak = float(self.options.get('hdr_peak', 1000))
-            r.history_key = None
             r.makeCurrent()
             try:
-                for _ in range(self.options['samples']):
-                    r.paintGL()
-                    if r.failed: raise RuntimeError('Ошибка GPU-рендеринга. Проверьте журнал и видеопамять.')
-                image = self.target.toImage()
-                if image.isNull():
-                    raise RuntimeError('Не удалось прочитать кадр из GPU.')
-                if self.options['video']:
-                    hdr = self.options.get('hdr', False)
-                    if hdr and image.depth() != 64:
-                        raise RuntimeError('GPU/Qt не вернул 16-битный HDR-буфер; экспорт остановлен без создания ложного HDR.')
-                    image = image.convertToFormat(QImage.Format_RGBA64 if hdr else QImage.Format_RGBA8888)
-                    data = bytes(image.bits())
-                    expected = self.options['width'] * self.options['height'] * (8 if hdr else 4)
-                    if len(data) != expected:
-                        raise RuntimeError('Некорректный размер пиксельного буфера.')
-                    if self.process.write(data) != expected:
-                        raise RuntimeError('Не удалось передать кадр в FFmpeg.')
-                elif not image.save(self.frame_path(self.frame), 'PNG'):
-                    raise RuntimeError('Не удалось записать PNG-кадр; проверьте свободное место и права доступа.')
+                r.paintGL()
+                if r.failed: raise RuntimeError('Ошибка GPU-рендеринга. Проверьте журнал и видеопамять.')
+                self.schedule.advance()
+                if self.schedule.done:
+                    image = self.target.toImage()
+                    if image.isNull():
+                        raise RuntimeError('Не удалось прочитать кадр из GPU.')
+                    if self.options['video']:
+                        hdr = self.options.get('hdr', False)
+                        if hdr and image.depth() != 64:
+                            raise RuntimeError('GPU/Qt не вернул 16-битный HDR-буфер; экспорт остановлен без создания ложного HDR.')
+                        image = image.convertToFormat(QImage.Format_RGBA64 if hdr else QImage.Format_RGBA8888)
+                        data = bytes(image.bits())
+                        expected = self.options['width'] * self.options['height'] * (8 if hdr else 4)
+                        if len(data) != expected:
+                            raise RuntimeError('Некорректный размер пиксельного буфера.')
+                        if self.process.write(data) != expected:
+                            raise RuntimeError('Не удалось передать кадр в FFmpeg.')
+                    elif not image.save(self.frame_path(self.frame), 'PNG'):
+                        raise RuntimeError('Не удалось записать PNG-кадр; проверьте свободное место и права доступа.')
             finally:
                 r.doneCurrent()
                 r.state = self.original_state
                 if self.original_scene is not None: r.scene = self.original_scene
                 r.elapsed = self.original_elapsed
-                r.export_size = None; r.export_framebuffer = None; r.export_hdr = False; r.history_key = None
+                r.export_size = None; r.export_framebuffer = None; r.export_hdr = False
+                r.export_tile = None; r.export_sync_gpu = False
+            if not self.schedule.done:
+                if self.schedule.index % self.schedule.tiles_per_sample == 0:
+                    self.progress.setLabelText(f'Кадр {self.frame + 1}/{self.frame_count}: выборка {sample + 1}/{self.options["samples"]}…')
+                QTimer.singleShot(0, self.render_next)
+                return
+            self.schedule = None
+            self.frame_state = self.frame_scene = None
             self.frame += 1
             self.progress.setValue(self.frame)
             if not self.active: return  # cancellation can be delivered by setValue's event processing
@@ -309,6 +345,14 @@ class AnimationExport:
         r.state = self.original_state; r.elapsed = self.original_elapsed; r.failed = self.original_failed
         r.export_in_progress = False
         r.export_size = None; r.export_framebuffer = None; r.export_hdr = False; r.history_key = None
+        r.export_tile = None; r.export_sync_gpu = False
+        for preview, previous in self.paused_previews:
+            try:
+                preview.export_in_progress = previous
+                if not previous: preview.update()
+            except RuntimeError:
+                pass  # A modeless preview may already have been closed.
+        self.paused_previews.clear()
         r.update()
         if self.temp is not None: self.temp.cleanup()
         if error: QMessageBox.warning(self.parent, 'Ошибка экспорта', error)
