@@ -9,7 +9,7 @@ import copy
 from dataclasses import dataclass
 
 from node_graph import compile_glsl, make_preset
-from fractal_scene import FractalScene, scene_glsl
+from fractal_scene import FractalScene, scene_glsl, scene_values, apply_scene_values
 from graph_editor import GraphEditor
 from timeline_ui import TimelinePanel
 from deep_precision import fp64_shader, split_float
@@ -878,8 +878,21 @@ class MandelbrotWidget(QOpenGLWidget):
 
     def custom_shader_source(self, graph, high_precision=False):
         source = FRAGMENT_SHADER.replace('// CUSTOM_GRAPH_BODY', compile_glsl(graph))
-        source = source.replace('void main()\n{\n    float aspect', scene_glsl(self.scene) + '\nvoid main()\n{\n    float aspect')
-        source = source.replace('    // Geometric fractals live', '    if (u_scene_enabled) { renderScene(point); return; }\n\n    // Geometric fractals live')
+        source = source.replace('void main()\n{\n    float aspect', scene_glsl(self.scene, high_precision) + '\nvoid main()\n{\n    float aspect')
+        scene_branch = '    if (u_scene_enabled) { renderScene(point); return; }\n\n'
+        if high_precision:
+            scene_branch = '''    if (u_scene_enabled) {
+        if (u_scene_fp64_eligible) {
+            dvec2 dp=(dvec2(gl_FragCoord.xy)+dvec2(u_jitter))/dvec2(u_resolution)*2.0-1.0;
+            dp.x*=double(u_resolution.x)/double(u_resolution.y);
+            dp+=dvec2(animOffset);
+            renderScene64(dvec2(u_center)+dvec2(u_center_low)+dp*double(u_scale));
+        } else renderScene(point);
+        return;
+    }
+
+'''
+        source = source.replace('    // Geometric fractals live', scene_branch + '    // Geometric fractals live')
         return fp64_shader(source) if high_precision else source
 
     def update_scene_program(self):
@@ -897,6 +910,7 @@ class MandelbrotWidget(QOpenGLWidget):
         self.scene_changed()
 
     def scene_changed(self):
+        if getattr(self, 'precision_callback', None): self.precision_callback()
         self.scene_revision += 1
         self.history_key = None
         self.update()
@@ -908,6 +922,8 @@ class MandelbrotWidget(QOpenGLWidget):
         functions.glUniform1i(loc('u_scene_local'), int(scene.local))
         functions.glUniform1f(loc('u_scene_coupling'), scene.coupling)
         functions.glUniform1i(loc('u_scene_count'), len(scene.objects))
+        eligible = self.state.normalization in (0, 5) and all(o.formula != 5 for o in scene.objects if o.enabled)
+        functions.glUniform1i(loc('u_scene_fp64_eligible'), int(eligible))
         for i, obj in enumerate(scene.objects):
             def name(n): return f'u_scene_{n}[{i}]'
             functions.glUniform1i(loc(name('formula')), obj.formula)
@@ -915,6 +931,9 @@ class MandelbrotWidget(QOpenGLWidget):
             functions.glUniform1i(loc(name('visible')), int(obj.enabled))
             functions.glUniform2f(loc(name('pos')), obj.x, obj.y)
             functions.glUniform2f(loc(name('c')), obj.c_x, obj.c_y)
+            if self.state.high_precision:
+                functions.glUniform2f(loc(name('pos_low')), split_float(obj.x)[1], split_float(obj.y)[1])
+                functions.glUniform2f(loc(name('c_low')), split_float(obj.c_x)[1], split_float(obj.c_y)[1])
             functions.glUniform1f(loc(name('scale')), obj.scale)
             functions.glUniform1f(loc(name('radius')), obj.radius)
             functions.glUniform1f(loc(name('softness')), obj.softness)
@@ -1798,8 +1817,14 @@ class Controls(QWidget):
         self.set_parameter("geometry_ratio", value)
 
     def update_precision_info(self):
+        scene = getattr(self.fractal, 'scene', None)
         if not self.state.high_precision:
             self.precision_info.setText('Точность: FP32')
+        elif scene is not None and scene.enabled:
+            if self.state.normalization in (0, 5) and all(o.formula != 5 for o in scene.objects if o.enabled):
+                self.precision_info.setText('Сцена: FP64 для координат и встроенных орбит; окраска FP32.')
+            else:
+                self.precision_info.setText('Сцена: FP32. FP64 требует встроенных формул и рациональной нормализации или её отсутствия.')
         elif (self.state.formula < 8 and self.state.plane in (0, 1) and
               self.state.normalization in (0, 5) and self.state.initial != 2):
             self.precision_info.setText('Точность: FP64 (комплексные орбиты)')
@@ -1994,6 +2019,7 @@ class MainWindow(QMainWindow):
         from scene_ui import ScenePanel
         self.scene_panel = ScenePanel(self.fractal)
         self.fractal.scene_panel = self.scene_panel
+        self.fractal.precision_callback = self.controls.update_precision_info
         self.controls.layout().insertWidget(2, self.scene_panel)
 
         self.controls.setMinimumWidth(360)
@@ -2013,6 +2039,8 @@ class MainWindow(QMainWindow):
         root = QSplitter(Qt.Vertical)
         root.addWidget(top)
         self.timeline_panel = TimelinePanel(self.state, self.apply_timeline_values, self.export_animation)
+        self.timeline_panel.extra_values = lambda: scene_values(self.fractal.scene)
+        self.scene_panel.timeline_panel = self.timeline_panel
         root.addWidget(self.timeline_panel)
         root.addWidget(self.debug)
         root.setSizes([650, 150, 100])
@@ -2023,6 +2051,14 @@ class MainWindow(QMainWindow):
         for name, value in values.items():
             if hasattr(self.state, name): setattr(self.state, name, value)
         self.controls.sync_animation_state()
+        before = scene_values(self.fractal.scene)
+        apply_scene_values(self.fractal.scene, values)
+        if scene_values(self.fractal.scene) != before:
+            self.fractal.scene_changed()
+            self.scene_panel.refresh_fields()
+            self.scene_panel.loading = True
+            try: self.scene_panel.coupling.setValue(self.fractal.scene.coupling)
+            finally: self.scene_panel.loading = False
         if hasattr(self, 'timeline_panel'):
             self.fractal.elapsed = self.timeline_panel.current
         self.fractal.update()
@@ -2036,8 +2072,10 @@ class MainWindow(QMainWindow):
             return
         options = dialog.options()
         if options['high_precision'] and self.fractal.scene.enabled:
-            reply = QMessageBox.question(self, 'FP64 и Fractal Mix', 'Сцена Fractal Mix вычисляется в FP32, даже если включена FP64. Продолжить?')
-            if reply != QMessageBox.Yes: return
+            norms = [self.state.normalization] + [key.value for key in timeline.tracks.get('normalization', [])]
+            if any(o.enabled and o.formula == 5 for o in self.fractal.scene.objects) or any(n not in (0, 5) for n in norms):
+                reply = QMessageBox.question(self, 'FP64 и Fractal Mix', 'FP64 в сцене поддерживает встроенные формулы и рациональную нормализацию или её отсутствие. В остальных режимах вся сцена переключается в FP32. Продолжить?')
+                if reply != QMessageBox.Yes: return
         elif options['high_precision']:
             from deep_precision import unsupported_times
             unsupported = unsupported_times(timeline, vars(self.state))

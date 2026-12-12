@@ -145,6 +145,7 @@ class TimelinePanel(QWidget):
     def __init__(self, state, on_change, on_export, parent=None):
         super().__init__(parent)
         self.state, self.on_change, self.on_export = state, on_change, on_export
+        self.extra_values = lambda: {}
         self.timeline = Timeline()
         self.current = 0.0
         self.play_start = None
@@ -154,6 +155,7 @@ class TimelinePanel(QWidget):
         top = QHBoxLayout()
         top.addWidget(QLabel('ТАЙМЛАЙН'))
         self.track = QComboBox(); self.track.addItem('Камера X/Y/масштаб', 'camera')
+        for slot in range(4): self.track.addItem(f'Объект {slot+1}: положение X/Y', f'scene_position_{slot}')
         for name, (label, _) in PARAMETERS.items(): self.track.addItem(label, name)
         self.track.currentIndexChanged.connect(self.refresh)
         top.addWidget(self.track)
@@ -185,7 +187,11 @@ class TimelinePanel(QWidget):
 
     def names(self):
         value = self.track.currentData()
-        return CAMERA if value == 'camera' else (value,)
+        if value == 'camera': return CAMERA
+        if value and value.startswith('scene_position_'):
+            slot = value.rsplit('_', 1)[1]
+            return (f'scene_{slot}_x', f'scene_{slot}_y')
+        return (value,)
 
     def refresh(self):
         times = sorted({key.time for name in self.names() for key in self.timeline.tracks.get(name, [])})
@@ -213,12 +219,25 @@ class TimelinePanel(QWidget):
             targets = [t for t in times if t > self.current + .0005]
             if targets: self.slider.setValue(round(targets[0] * 1000))
 
+    def baseline(self):
+        values = dict(vars(self.state)); values.update(self.extra_values())
+        return values
+
+    def remove_scene_slot(self, slot):
+        prefix = f'scene_{slot}_'
+        for name in list(self.timeline.tracks):
+            if name.startswith(prefix): self.timeline.tracks.pop(name)
+        self.refresh()
+
     def add_key(self):
         self.stop()
         try:
             # Validate the entire group before modifying any of its tracks.
-            for name in self.names(): validate_value(name, getattr(self.state, name))
-            for name in self.names(): self.timeline.set_key(name, self.current, getattr(self.state, name))
+            values = self.baseline()
+            for name in self.names():
+                if name not in values: raise ValueError('Сначала добавьте соответствующий объект сцены.')
+                validate_value(name, values[name])
+            for name in self.names(): self.timeline.set_key(name, self.current, values[name])
         except ValueError as exc:
             QMessageBox.warning(self, 'Ключевой кадр', str(exc)); return
         self.refresh()
@@ -226,7 +245,7 @@ class TimelinePanel(QWidget):
     def delete_key(self):
         self.stop()
         for name in self.names(): self.timeline.remove_key(name, self.current)
-        self.refresh(); self.on_change(self.timeline.evaluate(self.current, vars(self.state)))
+        self.refresh(); self.on_change(self.timeline.evaluate(self.current, self.baseline()))
 
     def edit_curve(self):
         keys = [k for name in self.names() for k in self.timeline.tracks.get(name, []) if k.time == round(self.current, 3)]
@@ -237,12 +256,12 @@ class TimelinePanel(QWidget):
         if dialog.exec():
             for key in keys:
                 key.mode = dialog.mode.currentData(); key.curve = tuple(dialog.canvas.points)
-            self.on_change(self.timeline.evaluate(self.current, vars(self.state)))
+            self.on_change(self.timeline.evaluate(self.current, self.baseline()))
 
     def seek_ms(self, value):
         self.current = value / 1000.0
         self.time_box.blockSignals(True); self.time_box.setValue(self.current); self.time_box.blockSignals(False)
-        self.on_change(self.timeline.evaluate(self.current, vars(self.state)))
+        self.on_change(self.timeline.evaluate(self.current, self.baseline()))
         if self.play_start is not None and not self._playing_tick: self.play_start = time.monotonic() - self.current
 
     def toggle_play(self):
