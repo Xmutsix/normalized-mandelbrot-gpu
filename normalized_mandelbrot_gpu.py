@@ -237,15 +237,63 @@ const float zetaWeights[48] = float[48](
     3.5527136788e-15
 );
 vec2 complexExp(vec2 z) { return exp(z.x) * vec2(cos(z.y), sin(z.y)); }
-vec2 zetaApprox(vec2 s) {
-    vec2 eta = vec2(0.0);
+vec2 zetaCdiv(vec2 a, vec2 b) { return cmul(a,vec2(b.x,-b.y))/dot(b,b); }
+vec2 zetaClog(vec2 z) { return vec2(log(length(z)),atan(z.y,z.x)); }
+vec2 zetaGamma(vec2 z) {
+    vec2 q=z-vec2(1.0,0.0);
+    vec2 a=vec2(0.99999999999980993,0.0);
+    a+=zetaCdiv(vec2(676.5203681218851,0.0),q+vec2(1,0));
+    a+=zetaCdiv(vec2(-1259.1392167224028,0.0),q+vec2(2,0));
+    a+=zetaCdiv(vec2(771.32342877765313,0.0),q+vec2(3,0));
+    a+=zetaCdiv(vec2(-176.61502916214059,0.0),q+vec2(4,0));
+    a+=zetaCdiv(vec2(12.507343278686905,0.0),q+vec2(5,0));
+    a+=zetaCdiv(vec2(-0.13857109526572012,0.0),q+vec2(6,0));
+    a+=zetaCdiv(vec2(9.984369578019572e-6,0.0),q+vec2(7,0));
+    a+=zetaCdiv(vec2(1.5056327351493116e-7,0.0),q+vec2(8,0));
+    vec2 t=q+vec2(7.5,0.0);
+    return 2.50662827463*cmul(complexExp(cmul(q+vec2(0.5,0.0),zetaClog(t))-t),a);
+}
+bool zetaApprox(vec2 s, out vec2 result) {
+    // Do not confuse numerical failure with escape or convergence.
+    if (s.x < -8.0 || s.x > 20.0 || abs(s.y)>20.0 || length(s-vec2(1,0))<0.01) return false;
+    bool reflect=s.x<0.5 && length(s)>=0.05;
+    vec2 q=reflect ? vec2(1.0,0.0)-s : s;
+    vec2 eta=vec2(0.0);
     for (int j=0; j<48; ++j) {
         float t=log(float(j+1));
-        vec2 term=complexExp(-s*t);
+        vec2 term=complexExp(-q*t);
         eta += (j % 2 == 0 ? zetaWeights[j] : -zetaWeights[j])*term;
     }
-    vec2 den=vec2(1.0,0.0)-complexExp((vec2(1.0,0.0)-s)*log(2.0));
-    return cmul(eta,vec2(den.x,-den.y))/dot(den,den);
+    vec2 den=vec2(1.0,0.0)-complexExp((vec2(1.0,0.0)-q)*log(2.0));
+    if (length(den)<0.02) return false;
+    result=zetaCdiv(eta,den);
+    if (reflect) {
+        vec2 w=1.57079632679*s;
+        vec2 sinw=vec2(sin(w.x)*cosh(w.y),cos(w.x)*sinh(w.y));
+        vec2 factor=complexExp(s*log(2.0)+(s-vec2(1,0))*log(3.14159265359));
+        result=cmul(cmul(cmul(factor,sinw),zetaGamma(vec2(1.0,0.0)-s)),result);
+    }
+    if (any(notEqual(result,result)) || any(greaterThan(abs(result),vec2(1e20)))) return false;
+    return true;
+}
+vec3 paint(float value, bool binaryValue);
+void writeSample(vec3 color);
+void renderZetaJulia(vec2 point) {
+    vec2 orbit=point;
+    bool converged=false, unsupported=false;
+    int steps=0;
+    for (int i=0; i<=2048; ++i) {
+        if (length(orbit-vec2(-0.295905005575214,0)) < 0.001) { converged=true; steps=i; break; }
+        if (i>=u_iterations) break;
+        vec2 next;
+        if (!zetaApprox(orbit,next)) { unsupported=true; break; }
+        orbit=next;
+    }
+    // Unsupported/poles are deliberately neutral, not labelled divergent.
+    if (unsupported) { writeSample(vec3(0.18)); return; }
+    if (!converged) { writeSample(vec3(0.0)); return; }
+    float value=1.0-exp(-float(steps)*0.08);
+    writeSample(paint(value,true));
 }
 
 vec2 customOrbit(vec2 z, vec2 c)
@@ -429,11 +477,7 @@ void main()
         return;
     }
 
-    if (u_formula == 13 && (point.x < -1.0 || point.x > 2.5 || abs(point.y) < 10.0 || abs(point.y) > 17.5)) {
-        // Outside the documented domain, never present extrapolation as reliable.
-        writeSample(vec3(0.0));
-        return;
-    }
+    if (u_formula == 13) { renderZetaJulia(point); return; }
     vec2 c = u_fixed_c;
     float strength = u_strength;
     if (u_plane == 0) c = point;
@@ -465,12 +509,6 @@ void main()
     if (u_plane == 1) z = point;
     if (u_plane == 4) z = vec2(point.x, u_fixed_z.y);
     if (u_plane == 5) z = vec2(u_fixed_z.x, point.x);
-    if (u_formula == 13) {
-        // Mandelbrot pullback: z_0=0, c=ζ(s)−1/2, with s=point.
-        c = zetaApprox(point) - vec2(0.5, 0.0);
-        z = vec2(0.0);
-        strength = u_strength;
-    }
 
     float sumRadius = 0.0;
     float sumChange = 0.0;
@@ -1454,16 +1492,16 @@ class Controls(QWidget):
             "Квадратичный (Mandelbrot / Julia)", "Кубический", "Четвёртая степень",
             "Burning Ship", "Tricorn", "Buffalo", "Perpendicular Ship", "Celtic",
             "Треугольник Серпинского", "Ковёр Серпинского", "Пыль Кантора", "Фрактал Виксека",
-            "Свой фрактал (узлы)", "Риман ζ(s) → Мандельброт (эксперимент)",
+            "Свой фрактал (узлы)", "Риман: итерации ζ(s) (эксперимент)",
         ])
         self.formula.setCurrentIndex(state.formula)
         self.formula.currentIndexChanged.connect(self.change_formula)
         form.addRow("Фрактал:", self.formula)
         self.zeta_view_button = QPushButton("Риман: вид первого нуля")
-        self.zeta_view_button.setToolTip('Устанавливает камеру около ½ + 14.134725i, без нормализации. FP32, ограниченная область.')
+        self.zeta_view_button.setToolTip('Устанавливает камеру около ½ + 14.134725i. Используется FP32 и ограниченное приближение ζ.')
         self.zeta_view_button.clicked.connect(self.zeta_view)
         form.addRow('', self.zeta_view_button)
-        zeta_help = QLabel('ζ: приближение FP32 только −1 ≤ Re(s) ≤ 2.5, 10 ≤ |Im(s)| ≤ 17.5; вне области чёрный фон. Вид не является проверкой гипотезы.')
+        zeta_help = QLabel('Итерации ζ в FP32: серые области означают выход за надёжный диапазон или близость к особенностям, а не расходимость. Это не проверка гипотезы.')
         zeta_help.setWordWrap(True); form.addRow('', zeta_help)
         self.edit_graph_button = QPushButton("Редактировать граф узлов…")
         self.edit_graph_button.clicked.connect(self.edit_graph)
@@ -1848,8 +1886,6 @@ class Controls(QWidget):
         self.center_x.setValue(0.5)
         self.center_y.setValue(14.1347251417347)
         self.zoom_spin.setValue(3.5)
-        self.normalization.setCurrentIndex(5)
-        self.color_mode.setCurrentIndex(4)
 
     def create_graph_preview(self):
         state = copy.deepcopy(self.state)
@@ -1922,7 +1958,8 @@ class Controls(QWidget):
             widget.setEnabled(not geometric)
         if self.state.formula == 13:
             self.plane.setEnabled(False); self.initial.setEnabled(False)
-            for spin in self.fixed_spins: spin.setEnabled(False)
+            for spin in [*self.fixed_spins, self.normalization, self.strength_slider, self.strength_spin,
+                         self.allow_reflection, self.color_mode, self.presets_box]: spin.setEnabled(False)
 
     def change_geometry_ratio(self, value):
         if self.state.formula == 8:
@@ -2092,7 +2129,8 @@ class Controls(QWidget):
             widget.setEnabled(not geometric)
         if self.state.formula == 13:
             self.plane.setEnabled(False); self.initial.setEnabled(False)
-            for spin in self.fixed_spins: spin.setEnabled(False)
+            for spin in [*self.fixed_spins, self.normalization, self.strength_slider, self.strength_spin,
+                         self.allow_reflection, self.color_mode, self.presets_box]: spin.setEnabled(False)
         self.sync_from_state()
 
     def sync_from_state(self):
