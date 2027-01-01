@@ -42,7 +42,7 @@ class ScenePanel(QGroupBox):
             spin.valueChanged.connect(self.field_changed); self.fields[name]=spin; form.addRow(label,spin)
         self.iterations = QSpinBox(); self.iterations.setRange(1,2048); self.iterations.valueChanged.connect(self.field_changed)
         form.addRow('Итерации:', self.iterations)
-        note = QLabel('Граф узлов добавляется как копия текущего применённого графа. Номер объекта соответствует дорожкам таймлайна. Сцена использует общие настройки окраски и нормализации.')
+        note = QLabel('Граф узлов добавляется как копия текущего применённого графа. Номер объекта соответствует дорожкам таймлайна. Сцена использует общую нормализацию. ζ работает в FP32, итерации могут быть медленными.')
         note.setWordWrap(True); layout.addWidget(note)
         self.refresh_fields()
 
