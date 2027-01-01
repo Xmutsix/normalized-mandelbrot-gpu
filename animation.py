@@ -210,7 +210,7 @@ def validate_value(name, value):
     elif name == 'samples':
         if type(value) is not int or value not in (1, 8, 16, 32, 64): raise ValueError('Недопустимое число выборок')
     elif kind == 'discrete':
-        limits = {'formula': 12, 'plane': 5, 'normalization': 5, 'initial': 2, 'color_mode': 4, 'palette': 2}
+        limits = {'formula': 13, 'plane': 5, 'normalization': 5, 'initial': 2, 'color_mode': 4, 'palette': 2}
         if type(value) is not int or not 0 <= value <= limits[name]: raise ValueError('Недопустимый индекс')
     elif name == 'strength' and not -10000 <= value <= 10000: raise ValueError('Сила вне диапазона')
     elif name == 'geometry_rotation' and not -180 <= value <= 180: raise ValueError('Поворот вне диапазона')
