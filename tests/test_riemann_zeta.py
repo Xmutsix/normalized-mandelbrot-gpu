@@ -1,7 +1,7 @@
 import math
 import unittest
 from animation import Timeline
-from riemann_zeta import zeta_reference, in_view_domain, COEFFICIENTS
+from riemann_zeta import zeta_reference, COEFFICIENTS, zeta_iter_value, iterate_zeta, FIXED_POINT
 
 
 class RiemannZetaTest(unittest.TestCase):
@@ -16,10 +16,26 @@ class RiemannZetaTest(unittest.TestCase):
 
     def test_pole_and_supported_window(self):
         with self.assertRaises(ValueError): zeta_reference(1)
-        self.assertTrue(in_view_domain(.5+14.134725j))
-        self.assertTrue(in_view_domain(.5-14.134725j))
-        self.assertFalse(in_view_domain(.5+18j))
-        self.assertFalse(in_view_domain(3+14j))
+        for s in (1+0j, 21+0j, -9+0j, 21j):
+            with self.assertRaises(ValueError): zeta_iter_value(s)
+
+    def test_functional_equation_and_fixed_point(self):
+        # Independent constants from mpmath (40-digit reference).
+        self.assertAlmostEqual(zeta_iter_value(0).real, -.5, places=10)
+        self.assertLess(abs(zeta_iter_value(-2+0j)), 1e-10)
+        self.assertLess(abs(zeta_iter_value(complex(FIXED_POINT))-FIXED_POINT), 1e-12)
+        self.assertLess(abs(zeta_iter_value(.5+14.134725141734693j)), 1e-8)
+        self.assertLess(abs(zeta_iter_value(2+0j)-math.pi**2/6), 1e-10)
+        for z in (-2+0j, -5+3j, -.5+14j, .5+14j, 2+0j):
+            self.assertAlmostEqual(abs(zeta_iter_value(z.conjugate())-zeta_iter_value(z).conjugate()), 0., places=9)
+
+    def test_orbits_and_distinct_failure_states(self):
+        self.assertEqual(iterate_zeta(complex(FIXED_POINT)), ('converged', 0))
+        status, count = iterate_zeta(0j)
+        self.assertEqual(status, 'converged'); self.assertGreater(count, 0)
+        self.assertEqual(iterate_zeta(0j, 1)[0], 'unresolved')
+        self.assertEqual(iterate_zeta(1+0j)[0], 'unsupported')
+        self.assertEqual(iterate_zeta(25+0j)[0], 'unsupported')
 
     def test_timeline_accepts_and_roundtrips_new_formula(self):
         t=Timeline(); t.set_key('formula', 0, 13)
