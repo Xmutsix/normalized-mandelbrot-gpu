@@ -54,6 +54,41 @@ class SceneModelTest(unittest.TestCase):
         self.assertIn('min(totalWeight,1.0)',source)
 
 
+class ZetaSceneTest(unittest.TestCase):
+    def test_zeta_scene_and_fp64_fallback(self):
+        from fractal_scene import scene_supports_fp64, ZETA_FORMULA
+        scene=FractalScene(); scene.add(SceneObject(formula=ZETA_FORMULA))
+        self.assertFalse(scene_supports_fp64(scene, 5))
+        self.assertFalse(scene_supports_fp64(scene, 0))
+        scene.objects[0].enabled=False
+        self.assertTrue(scene_supports_fp64(scene, 5))
+        self.assertFalse(scene_supports_fp64(scene, 1))
+        scene.add(SceneObject(formula=0))
+        self.assertTrue(scene_supports_fp64(scene, 0))
+        scene.objects[0].enabled=True
+        source=scene_glsl(scene, True)
+        self.assertIn('u_scene_formula[j] == 6', source)
+        self.assertIn('if (f==6)', source)
+        self.assertIn('zetaApprox(inputZ,zf)', source)
+        self.assertIn('nextZ[j]=normalizeZ(zr,u_strength)', source)
+        self.assertIn('!failedZ[k]', source)
+        self.assertIn('stopped[j]=nextStopped[j]', source)
+        self.assertIn('sceneZetaColor(inputZ,step)', source)
+        self.assertIn('void renderScene64(dvec2 point)', source)
+
+    def test_zeta_slot_animation_and_copy(self):
+        from fractal_scene import ZETA_FORMULA, scene_values, apply_scene_values
+        from animation import Timeline
+        import copy
+        scene=FractalScene(); scene.add(SceneObject(formula=ZETA_FORMULA,x=-1))
+        scene.duplicate(0); scene.objects[1].x=2
+        timeline=Timeline(4); timeline.set_key('scene_0_x',0,-1); timeline.set_key('scene_0_x',4,1)
+        snapshot=copy.deepcopy(scene); apply_scene_values(snapshot,timeline.evaluate(2,scene_values(scene)))
+        self.assertAlmostEqual(snapshot.objects[0].x,0.)
+        self.assertEqual(scene.objects[0].x,-1)
+        self.assertEqual(snapshot.objects[1].formula,ZETA_FORMULA)
+
+
 class SceneAnimationTest(unittest.TestCase):
     def test_animation_survives_other_object_deletion_and_export_copy(self):
         import copy

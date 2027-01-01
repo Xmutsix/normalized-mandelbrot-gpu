@@ -4,7 +4,8 @@ import copy
 from node_graph import make_preset, compile_glsl, validate
 
 MAX_OBJECTS = 4
-FORMULAS = ('Mandelbrot', 'Julia', 'Кубический', 'Burning Ship', 'Tricorn', 'Граф узлов')
+FORMULAS = ('Mandelbrot', 'Julia', 'Кубический', 'Burning Ship', 'Tricorn', 'Граф узлов', 'Риман ζ: поиск нулей')
+ZETA_FORMULA = 6
 
 @dataclass
 class SceneObject:
@@ -60,6 +61,82 @@ def apply_scene_values(scene, values):
             key = f'scene_{obj.slot}_{name}'
             if key in values: setattr(obj, name, values[key])
 
+
+
+
+def scene_supports_fp64(scene, normalization):
+    return normalization in (0, 5) and all(o.formula not in (5, ZETA_FORMULA) for o in scene.objects if o.enabled)
+
+
+def scene_zeta_source(source):
+    """Extend the float scene only; double precision falls back when ζ is visible."""
+    replacements = [
+        ("    float weights[4]; float escape[4];", """    float weights[4]; float escape[4];
+    bool stopped[4]; bool nextStopped[4]; bool failedZ[4]; bool nextFailedZ[4];
+    vec3 zColors[4]; vec3 nextColors[4];"""),
+        ("        weights[j]=0.0; escape[j]=0.0; escapeRadius[j]=4.0;", """        stopped[j]=false; failedZ[j]=false; zColors[j]=toLinear(vec3(.035,.06,.29));
+        weights[j]=0.0; escape[j]=0.0; escapeRadius[j]=4.0;"""),
+        ("z[j] = u_scene_formula[j] == 1 ? localPoint : vec2(0.0);", "z[j] = (u_scene_formula[j] == 1 || u_scene_formula[j] == 6) ? localPoint : vec2(0.0);"),
+        ("            nextZ[j]=z[j]; nextEscape[j]=escape[j];", """            nextZ[j]=z[j]; nextEscape[j]=escape[j];
+            nextStopped[j]=stopped[j]; nextFailedZ[j]=failedZ[j]; nextColors[j]=zColors[j];"""),
+        ("weights[j]<=0.0 || step>=u_scene_iterations[j]) continue;", "weights[j]<=0.0 || step>=u_scene_iterations[j] || stopped[j]) continue;"),
+        ("if (k != j && weights[k]>0.0 && step<u_scene_iterations[k]) {", "if (k != j && weights[k]>0.0 && step<u_scene_iterations[k] && !failedZ[k]) {"),
+        ("others += clamp(z[k],vec2(-4.0),vec2(4.0))*weights[k]; sum+=weights[k];", """float limit = (u_scene_formula[k]==6 || u_scene_formula[j]==6) ? 40.0 : 4.0;
+                    others += clamp(z[k],vec2(-limit),vec2(limit))*weights[k]; sum+=weights[k];"""),
+        ("            vec2 w=inputZ;", """            if (f==6) {
+                vec2 zf;
+                if (!zetaApprox(inputZ,zf)) { nextFailedZ[j]=true; nextStopped[j]=true; continue; }
+                if (length(zf)<.001) {
+                    nextColors[j]=sceneZetaColor(inputZ,step);
+                    nextStopped[j]=true; continue;
+                }
+                vec2 fp,fm;
+                if (!zetaApprox(inputZ+vec2(.003,0),fp) || !zetaApprox(inputZ-vec2(.003,0),fm)) {
+                    nextFailedZ[j]=true; nextStopped[j]=true; continue;
+                }
+                vec2 deriv=(fp-fm)/.006;
+                if (dot(deriv,deriv)<1e-10) { nextStopped[j]=true; continue; }
+                vec2 zr=inputZ-zetaCdiv(zf,deriv);
+                if (any(isnan(zr)) || any(isinf(zr))) { nextFailedZ[j]=true; nextStopped[j]=true; continue; }
+                if (abs(zr.x)>30.0 || abs(zr.y)>40.0) { nextStopped[j]=true; continue; }
+                nextZ[j]=normalizeZ(zr,u_strength);
+                continue;
+            }
+            vec2 w=inputZ;"""),
+        ("for (int j=0; j<4; ++j) { z[j]=nextZ[j]; escape[j]=nextEscape[j]; }", """for (int j=0; j<4; ++j) { z[j]=nextZ[j]; escape[j]=nextEscape[j];
+            stopped[j]=nextStopped[j]; failedZ[j]=nextFailedZ[j]; zColors[j]=nextColors[j]; }"""),
+        ("    float value=0.0; float inside=0.0;", "    float value=0.0; float inside=0.0; float complexWeight=0.0; vec3 zetaColor=vec3(0.0);"),
+        ("""        float v;
+        float iters""", """        if (u_scene_formula[j]==6) {
+            zetaColor+=(failedZ[j] ? vec3(0,1,0) : zColors[j])*weights[j];
+            continue;
+        }
+        complexWeight+=weights[j];
+        float v;
+        float iters"""),
+        ("""    value/=totalWeight;
+    vec3 color=paint(value, inside/totalWeight>=u_threshold);""", """    vec3 color=zetaColor/totalWeight;
+    if (complexWeight>0.0) color+=paint(value/complexWeight, inside/complexWeight>=u_threshold)*complexWeight/totalWeight;"""),
+    ]
+    for old, new in replacements:
+        if source.count(old) != 1: raise ValueError('Scene zeta shader marker missing: ' + old)
+        source=source.replace(old,new,1)
+    helper = '''
+vec3 sceneZetaColor(vec2 orbit, int steps) {
+    const float roots[7]=float[7](14.1347251417347,21.0220396387716,25.0108575801457,
+        30.4248761258595,32.9350615877392,37.5861781588257,40.9187190121475);
+    const vec3 colors[7]=vec3[7](vec3(.97,.58,.58),vec3(.81,.34,.62),vec3(.62,.27,.80),
+        vec3(.93,.55,.73),vec3(.72,.42,.80),vec3(.92,.59,.50),vec3(.63,.34,.71));
+    int best=0; float delta=abs(orbit.y-roots[0]);
+    for(int r=1;r<7;++r) if(abs(orbit.y-roots[r])<delta) {best=r; delta=abs(orbit.y-roots[r]);}
+    if (abs(orbit.x-.5)>=.02 || delta>=.02) return toLinear(vec3(.035,.06,.29));
+    vec3 col=colors[best]*(.35+.65*exp(-float(steps)/18.0));
+    if (u_palette==1) col=vec3(1.0);
+    else if (u_palette==2) col=vec3(dot(col,vec3(.2126,.7152,.0722)));
+    return toLinear(col);
+}
+'''
+    return source.replace('void renderScene(vec2 point)', helper+'\nvoid renderScene(vec2 point)', 1)
 
 def scene_glsl(scene, high_precision=False):
     """Fixed number of uniforms; only user graphs are compiled into source."""
@@ -162,7 +239,7 @@ void renderScene(vec2 point) {
 }
 '''
     if not high_precision:
-        return source
+        return scene_zeta_source(source)
     # Built-in polynomial scene orbits in doubles. Custom node graphs and other
     # normalization modes intentionally stay on the float path.
     body = source[source.index('void renderScene(vec2 point)'):]
@@ -194,7 +271,7 @@ void renderScene(vec2 point) {
     for old, new in replacements:
         if old not in body: raise ValueError('Scene FP64 shader marker missing: ' + old)
         body = body.replace(old, new)
-    return source + '''
+    return scene_zeta_source(source) + '''
 uniform vec2 u_scene_pos_low[4];
 uniform vec2 u_scene_c_low[4];
 uniform bool u_scene_fp64_eligible;

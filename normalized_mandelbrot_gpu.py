@@ -9,7 +9,7 @@ import copy
 from dataclasses import dataclass
 
 from node_graph import compile_glsl, make_preset
-from fractal_scene import FractalScene, scene_glsl, scene_values, apply_scene_values
+from fractal_scene import FractalScene, scene_glsl, scene_values, apply_scene_values, scene_supports_fp64
 from graph_editor import GraphEditor
 from timeline_ui import TimelinePanel
 from deep_precision import fp64_shader, split_float
@@ -185,61 +185,77 @@ vec2 cmul(vec2 a, vec2 b)
 }
 
 
-// Euler-accelerated eta sum, restricted to a bounded exploratory window.
-const float zetaWeights[48] = float[48](
+// 64-term Euler-accelerated eta series; not the Borwein algorithm.
+const float zetaWeights[64] = float[64](
     1.0,
     1.0,
-    0.999999999996,
-    0.999999999934,
-    0.999999999243,
-    0.99999999316,
-    0.999999949563,
-    0.99999968798,
-    0.999998347367,
-    0.999992389087,
-    0.999969151796,
-    0.999888877519,
-    0.999641365163,
-    0.998955946333,
-    0.997242399257,
-    0.993358359219,
-    0.98534752664,
-    0.970268312373,
-    0.944298554469,
-    0.903293673569,
-    0.843836596263,
-    0.764560493189,
-    0.667267093962,
-    0.557283251357,
-    0.442716748643,
-    0.332732906038,
-    0.235439506811,
-    0.156163403737,
-    0.096706326431,
-    0.0557014455305,
-    0.0297316876269,
-    0.0146524733603,
-    0.00664164078112,
-    0.00275760074275,
-    0.001044053667,
-    0.000358634836697,
-    0.000111122481311,
-    3.08482038882e-05,
-    7.61091305534e-06,
-    1.65263335461e-06,
-    3.12020421944e-07,
-    5.04374106924e-08,
-    6.84024215047e-09,
-    7.56916307409e-10,
-    6.56292797885e-11,
-    4.18154399995e-12,
-    1.74082970261e-13,
-    3.5527136788e-15
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    0.999999999995,
+    0.999999999962,
+    0.999999999722,
+    0.999999998229,
+    0.999999990018,
+    0.999999949707,
+    0.999999771669,
+    0.999999059519,
+    0.999996465256,
+    0.999987817714,
+    0.999961334616,
+    0.999886558809,
+    0.999691310868,
+    0.999218605328,
+    0.998155017862,
+    0.995926548886,
+    0.991570904978,
+    0.983617120451,
+    0.970029405217,
+    0.948289060842,
+    0.91567854428,
+    0.869782261712,
+    0.809133602603,
+    0.733845611986,
+    0.646009622933,
+    0.549673376874,
+    0.450326623126,
+    0.353990377067,
+    0.266154388014,
+    0.190866397397,
+    0.130217738288,
+    0.0843214557199,
+    0.051710939158,
+    0.0299705947835,
+    0.0163828795494,
+    0.00842909502214,
+    0.00407345111435,
+    0.00184498213827,
+    0.000781394672414,
+    0.000308689132034,
+    0.000113441191442,
+    3.86653844064e-05,
+    1.21822860815e-05,
+    3.53474377127e-06,
+    9.40481078215e-07,
+    2.28330535022e-07,
+    5.02928992242e-08,
+    9.98249111893e-09,
+    1.77111169009e-09,
+    2.78133612116e-10,
+    3.81907067277e-11,
+    4.51450948022e-12,
+    4.50140846906e-13,
+    3.6815223179e-14,
+    2.37142120177e-15,
+    1.12811236047e-16,
+    3.52365706058e-18,
+    5.42101086243e-20
 );
 vec2 complexExp(vec2 z) { return exp(z.x) * vec2(cos(z.y), sin(z.y)); }
 vec2 zetaCdiv(vec2 a, vec2 b) { return cmul(a,vec2(b.x,-b.y))/dot(b,b); }
 vec2 zetaClog(vec2 z) { return vec2(log(length(z)),atan(z.y,z.x)); }
-vec2 zetaGamma(vec2 z) {
+vec2 zetaLogGamma(vec2 z) {
     vec2 q=z-vec2(1.0,0.0);
     vec2 a=vec2(0.99999999999980993,0.0);
     a+=zetaCdiv(vec2(676.5203681218851,0.0),q+vec2(1,0));
@@ -251,49 +267,81 @@ vec2 zetaGamma(vec2 z) {
     a+=zetaCdiv(vec2(9.984369578019572e-6,0.0),q+vec2(7,0));
     a+=zetaCdiv(vec2(1.5056327351493116e-7,0.0),q+vec2(8,0));
     vec2 t=q+vec2(7.5,0.0);
-    return 2.50662827463*cmul(complexExp(cmul(q+vec2(0.5,0.0),zetaClog(t))-t),a);
+    return vec2(0.9189385332,0)+cmul(q+vec2(0.5,0.0),zetaClog(t))-t+zetaClog(a);
+}
+vec2 zetaLogSin(vec2 w) {
+    if (w.y>=0.0)
+        return vec2(w.y-log(2.0),1.57079632679-w.x)+zetaClog(vec2(1,0)-complexExp(vec2(-2.0*w.y,2.0*w.x)));
+    return vec2(-w.y-log(2.0),w.x-1.57079632679)+zetaClog(vec2(1,0)-complexExp(vec2(2.0*w.y,-2.0*w.x)));
 }
 bool zetaApprox(vec2 s, out vec2 result) {
-    // Do not confuse numerical failure with escape or convergence.
-    if (s.x < -8.0 || s.x > 20.0 || abs(s.y)>20.0 || length(s-vec2(1,0))<0.01) return false;
+    if (s.x>30.0) { result=vec2(1.0,0.0); return true; }
+    if (abs(s.y)>45.0 || length(s-vec2(1,0))<1e-5) return false;
     bool reflect=s.x<0.5 && length(s)>=0.05;
     vec2 q=reflect ? vec2(1.0,0.0)-s : s;
-    vec2 eta=vec2(0.0);
-    for (int j=0; j<48; ++j) {
+    float k=floor(q.y*log(2.0)/6.28318530718+0.5);
+    vec2 root=vec2(1.0,k*6.28318530718/log(2.0));
+    vec2 delta=q-root;
+    bool removable=abs(k)>0.5 && length(delta)<0.002;
+    vec2 eta=vec2(0), d1=vec2(0), d2=vec2(0), d3=vec2(0);
+    for (int j=0; j<64; ++j) {
         float t=log(float(j+1));
-        vec2 term=complexExp(-q*t);
-        eta += (j % 2 == 0 ? zetaWeights[j] : -zetaWeights[j])*term;
+        vec2 term=(j % 2 == 0 ? zetaWeights[j] : -zetaWeights[j])*complexExp(-(removable ? root : q)*t);
+        if (removable) { d1-=term*t; d2+=term*t*t; d3-=term*t*t*t; }
+        else eta+=term;
     }
-    vec2 den=vec2(1.0,0.0)-complexExp((vec2(1.0,0.0)-q)*log(2.0));
-    if (length(den)<0.02) return false;
-    result=zetaCdiv(eta,den);
+    if (removable) {
+        vec2 num=d1+cmul(d2,delta)*0.5+cmul(d3,cmul(delta,delta))/6.0;
+        vec2 den=vec2(log(2.0),0)-delta*(log(2.0)*log(2.0)*0.5)+cmul(delta,delta)*(log(2.0)*log(2.0)*log(2.0)/6.0);
+        result=zetaCdiv(num,den);
+    } else {
+        vec2 den=vec2(1.0,0.0)-complexExp((vec2(1.0,0.0)-q)*log(2.0));
+        if (dot(den,den)<1e-12) return false;
+        result=zetaCdiv(eta,den);
+    }
     if (reflect) {
         vec2 w=1.57079632679*s;
-        vec2 sinw=vec2(sin(w.x)*cosh(w.y),cos(w.x)*sinh(w.y));
-        vec2 factor=complexExp(s*log(2.0)+(s-vec2(1,0))*log(3.14159265359));
-        result=cmul(cmul(cmul(factor,sinw),zetaGamma(vec2(1.0,0.0)-s)),result);
+        vec2 logfactor=s*log(2.0)+(s-vec2(1,0))*log(3.14159265359)+zetaLogSin(w)+zetaLogGamma(vec2(1,0)-s);
+        if (logfactor.x>80.0) return false;
+        result=cmul(complexExp(logfactor),result);
     }
-    if (any(notEqual(result,result)) || any(greaterThan(abs(result),vec2(1e20)))) return false;
-    return true;
+    return !any(isnan(result)) && !any(isinf(result));
 }
-vec3 paint(float value, bool binaryValue);
+vec3 toLinear(vec3 c);
 void writeSample(vec3 color);
-void renderZetaJulia(vec2 point) {
+void renderZetaNewton(vec2 point) {
     vec2 orbit=point;
-    bool converged=false, unsupported=false;
-    int steps=0;
-    for (int i=0; i<=2048; ++i) {
-        if (length(orbit-vec2(-0.295905005575214,0)) < 0.001) { converged=true; steps=i; break; }
+    const float roots[7] = float[7](14.1347251417347,21.0220396387716,25.0108575801457,
+                                   30.4248761258595,32.9350615877392,37.5861781588257,40.9187190121475);
+    const vec3 colors[7] = vec3[7](vec3(.97,.58,.58),vec3(.81,.34,.62),vec3(.62,.27,.80),
+        vec3(.93,.55,.73),vec3(.72,.42,.80),vec3(.92,.59,.50),vec3(.63,.34,.71));
+    vec3 background=toLinear(vec3(.035,.06,.29));
+    for (int i=0; i<2048; ++i) {
         if (i>=u_iterations) break;
-        vec2 next;
-        if (!zetaApprox(orbit,next)) { unsupported=true; break; }
-        orbit=next;
+        vec2 f;
+        if (!zetaApprox(orbit,f)) { writeSample(vec3(0.0,1.0,0.0)); return; }
+        if (length(f)<.001) {
+            int best=0; float delta=abs(orbit.y-roots[0]);
+            for (int r=1; r<7; ++r) if (abs(orbit.y-roots[r])<delta) {best=r; delta=abs(orbit.y-roots[r]);}
+            if (abs(orbit.x-.5)<.02 && delta<.02) {
+                float brightness=.35+.65*exp(-float(i)/18.0);
+                vec3 col=colors[best]*brightness;
+                if (u_palette==1) col=vec3(1.0);
+                else if (u_palette==2) col=vec3(dot(col,vec3(.2126,.7152,.0722)));
+                writeSample(toLinear(col)); return;
+            }
+            break;
+        }
+        vec2 fp,fm;
+        const float h=.003;
+        if (!zetaApprox(orbit+vec2(h,0),fp) || !zetaApprox(orbit-vec2(h,0),fm)) break;
+        vec2 derivative=(fp-fm)/(2.0*h);
+        if (dot(derivative,derivative)<1e-10) break;
+        orbit-=zetaCdiv(f,derivative);
+        if (any(isnan(orbit)) || any(isinf(orbit))) { writeSample(vec3(0.0,1.0,0.0)); return; }
+        if (abs(orbit.x)>30.0 || abs(orbit.y)>40.0) break;
     }
-    // Unsupported/poles are deliberately neutral, not labelled divergent.
-    if (unsupported) { writeSample(vec3(0.18)); return; }
-    if (!converged) { writeSample(vec3(0.0)); return; }
-    float value=1.0-exp(-float(steps)*0.08);
-    writeSample(paint(value,true));
+    writeSample(background);
 }
 
 vec2 customOrbit(vec2 z, vec2 c)
@@ -477,7 +525,7 @@ void main()
         return;
     }
 
-    if (u_formula == 13) { renderZetaJulia(point); return; }
+    if (u_formula == 13) { renderZetaNewton(point); return; }
     vec2 c = u_fixed_c;
     float strength = u_strength;
     if (u_plane == 0) c = point;
@@ -1028,6 +1076,7 @@ class MandelbrotWidget(QOpenGLWidget):
 
     def scene_changed(self):
         if getattr(self, 'precision_callback', None): self.precision_callback()
+        if getattr(self, 'scene_controls_callback', None): self.scene_controls_callback()
         self.scene_revision += 1
         self.history_key = None
         self.update()
@@ -1039,7 +1088,7 @@ class MandelbrotWidget(QOpenGLWidget):
         functions.glUniform1i(loc('u_scene_local'), int(scene.local))
         functions.glUniform1f(loc('u_scene_coupling'), scene.coupling)
         functions.glUniform1i(loc('u_scene_count'), len(scene.objects))
-        eligible = self.state.normalization in (0, 5) and all(o.formula != 5 for o in scene.objects if o.enabled)
+        eligible = scene_supports_fp64(scene, self.state.normalization)
         functions.glUniform1i(loc('u_scene_fp64_eligible'), int(eligible))
         for i, obj in enumerate(scene.objects):
             def name(n): return f'u_scene_{n}[{i}]'
@@ -1492,16 +1541,16 @@ class Controls(QWidget):
             "Квадратичный (Mandelbrot / Julia)", "Кубический", "Четвёртая степень",
             "Burning Ship", "Tricorn", "Buffalo", "Perpendicular Ship", "Celtic",
             "Треугольник Серпинского", "Ковёр Серпинского", "Пыль Кантора", "Фрактал Виксека",
-            "Свой фрактал (узлы)", "Риман: итерации ζ(s) (эксперимент)",
+            "Свой фрактал (узлы)", "Риман: поиск нулей ζ (метод Ньютона)",
         ])
         self.formula.setCurrentIndex(state.formula)
         self.formula.currentIndexChanged.connect(self.change_formula)
         form.addRow("Фрактал:", self.formula)
         self.zeta_view_button = QPushButton("Риман: вид первого нуля")
-        self.zeta_view_button.setToolTip('Устанавливает камеру около ½ + 14.134725i. Используется FP32 и ограниченное приближение ζ.')
+        self.zeta_view_button.setToolTip('Область Im(s) ≈ 12–26, около первых трёх нетривиальных нулей. FP32.')
         self.zeta_view_button.clicked.connect(self.zeta_view)
         form.addRow('', self.zeta_view_button)
-        zeta_help = QLabel('Итерации ζ в FP32: серые области означают выход за надёжный диапазон или близость к особенностям, а не расходимость. Это не проверка гипотезы.')
+        zeta_help = QLabel('Поиск нулей ζ методом Ньютона (FP32): зелёный — ошибка вычисления; тёмный — нет подтверждённой сходимости. Это не проверка гипотезы.')
         zeta_help.setWordWrap(True); form.addRow('', zeta_help)
         self.edit_graph_button = QPushButton("Редактировать граф узлов…")
         self.edit_graph_button.clicked.connect(self.edit_graph)
@@ -1883,9 +1932,9 @@ class Controls(QWidget):
 
     def zeta_view(self):
         self.formula.setCurrentIndex(13)
-        self.center_x.setValue(0.5)
-        self.center_y.setValue(14.1347251417347)
-        self.zoom_spin.setValue(3.5)
+        self.center_x.setValue(3.5)
+        self.center_y.setValue(19.0)
+        self.zoom_spin.setValue(0.5)
 
     def create_graph_preview(self):
         state = copy.deepcopy(self.state)
@@ -1960,6 +2009,16 @@ class Controls(QWidget):
             self.plane.setEnabled(False); self.initial.setEnabled(False)
             for spin in [*self.fixed_spins, self.normalization, self.strength_slider, self.strength_spin,
                          self.allow_reflection, self.color_mode, self.presets_box]: spin.setEnabled(False)
+        self.sync_scene_controls()
+
+    def sync_scene_controls(self):
+        # Scene normalization is independent of the inactive standalone formula.
+        scene = getattr(self.fractal, 'scene', None)
+        scene_on = bool(scene and scene.enabled)
+        enabled = scene_on or (self.state.formula != 13 and not 8 <= self.state.formula <= 11)
+        for widget in (self.normalization, self.strength_slider, self.strength_spin,
+                       self.allow_reflection, self.color_mode, self.presets_box):
+            widget.setEnabled(enabled)
 
     def change_geometry_ratio(self, value):
         if self.state.formula == 8:
@@ -1973,7 +2032,7 @@ class Controls(QWidget):
         if not self.state.high_precision:
             self.precision_info.setText('Точность: FP32')
         elif scene is not None and scene.enabled:
-            if self.state.normalization in (0, 5) and all(o.formula != 5 for o in scene.objects if o.enabled):
+            if scene_supports_fp64(scene, self.state.normalization):
                 self.precision_info.setText('Сцена: FP64 для координат и встроенных орбит; окраска FP32.')
             else:
                 self.precision_info.setText('Сцена: FP32. FP64 требует встроенных формул и рациональной нормализации или её отсутствия.')
@@ -2131,6 +2190,7 @@ class Controls(QWidget):
             self.plane.setEnabled(False); self.initial.setEnabled(False)
             for spin in [*self.fixed_spins, self.normalization, self.strength_slider, self.strength_spin,
                          self.allow_reflection, self.color_mode, self.presets_box]: spin.setEnabled(False)
+        self.sync_scene_controls()
         self.sync_from_state()
 
     def sync_from_state(self):
@@ -2176,6 +2236,7 @@ class MainWindow(QMainWindow):
         self.scene_panel = ScenePanel(self.fractal)
         self.fractal.scene_panel = self.scene_panel
         self.fractal.precision_callback = self.controls.update_precision_info
+        self.fractal.scene_controls_callback = self.controls.sync_scene_controls
         self.controls.layout().insertWidget(2, self.scene_panel)
 
         self.controls.setMinimumWidth(360)
@@ -2229,8 +2290,8 @@ class MainWindow(QMainWindow):
         options = dialog.options()
         if options['high_precision'] and self.fractal.scene.enabled:
             norms = [self.state.normalization] + [key.value for key in timeline.tracks.get('normalization', [])]
-            if any(o.enabled and o.formula == 5 for o in self.fractal.scene.objects) or any(n not in (0, 5) for n in norms):
-                reply = QMessageBox.question(self, 'FP64 и Fractal Mix', 'FP64 в сцене поддерживает встроенные формулы и рациональную нормализацию или её отсутствие. В остальных режимах вся сцена переключается в FP32. Продолжить?')
+            if any(not scene_supports_fp64(self.fractal.scene, n) for n in norms):
+                reply = QMessageBox.question(self, 'FP64 и Fractal Mix', 'FP64 в сцене поддерживает только встроенные полиномиальные формулы и рациональную нормализацию или её отсутствие; ζ и графы не поддерживают FP64. В остальных режимах вся сцена переключается в FP32. Продолжить?')
                 if reply != QMessageBox.Yes: return
         elif options['high_precision']:
             from deep_precision import unsupported_times

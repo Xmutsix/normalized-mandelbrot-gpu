@@ -240,13 +240,12 @@ class ShaderTest(unittest.TestCase):
                 for texture in textures: texture.release()
         self.assertEqual(render(100), render(13))
 
-    def test_riemann_zeta_iterated_basin_on_gpu(self):
-        # Grayscale output is linear; unsupported points are marked neutral grey.
-        unsupported = self.render(u_formula=13, u_center=(25., 0.), u_resolution=(1.,1.), u_palette=2)
-        self.assertTrue(all(abs(v-46)<=1 for v in unsupported))
-        fixed = self.render(u_formula=13, u_center=(-.295905, 0.), u_resolution=(1.,1.), u_palette=1)
-        self.assertEqual(fixed, bytes((255,255,255)))
-        image = self.render(u_formula=13, u_center=(.5, 14.134725), u_scale=1., u_palette=2, u_iterations=60)
+    def test_riemann_newton_basins_on_gpu(self):
+        unsupported = self.render(u_formula=13, u_center=(.5, 50.), u_resolution=(1.,1.), u_palette=2)
+        self.assertEqual(unsupported, bytes((0,255,0)))
+        root = self.render(u_formula=13, u_center=(.5, 14.134725), u_resolution=(1.,1.), u_palette=1)
+        self.assertEqual(root, bytes((255,255,255)))
+        image = self.render(u_formula=13, u_center=(3.5, 19.), u_scale=7., u_palette=0, u_iterations=32)
         self.assertGreater(len(set(image)), 5)
 
     def test_random_graphs_compile_on_gpu(self):
