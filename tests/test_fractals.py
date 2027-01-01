@@ -240,6 +240,16 @@ class ShaderTest(unittest.TestCase):
                 for texture in textures: texture.release()
         self.assertEqual(render(100), render(13))
 
+    def test_riemann_fractal_gpu_window_and_structure(self):
+        # The one-pixel sample lands at the exact centre; outside the supported
+        # interval it must not claim to be a valid zeta visualization.
+        outside = self.render(u_formula=13, u_center=(.5, 20.), u_resolution=(1.,1.),
+                              u_palette=2, u_normalization=5, u_color_mode=4)
+        self.assertEqual(outside, bytes((0,0,0)))
+        image = self.render(u_formula=13, u_center=(.5, 14.134725), u_scale=1.,
+                            u_palette=2, u_normalization=5, u_color_mode=4, u_iterations=60)
+        self.assertGreater(len(set(image)), 5)
+
     def test_random_graphs_compile_on_gpu(self):
         from graph_randomizer import generate_candidates
         graphs, _, _ = generate_candidates(5, 123)
